@@ -5,6 +5,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.ToneGenerator
@@ -13,6 +16,8 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
@@ -39,22 +44,25 @@ import org.osmdroid.views.overlay.mylocation.MyLocationNewOverlay
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var mapView: MapView
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
+    private lateinit var speedView: TextView
     private var myLoc: MyLocationNewOverlay? = null
+    private var locationManager: LocationManager? = null
 
     private val detector = LaneDetector()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var tone: ToneGenerator? = null
     private var lastBeep = 0L
 
+    private var screenW = 0
     private var smallW = 0
-    private var largeW = 0
-    private var previewLarge = false
+    private var curW = 0
 
     @Volatile private var videoRunning = false
     @Volatile private var zeroOffset = 0.0
@@ -62,6 +70,19 @@ class MainActivity : ComponentActivity() {
     @Volatile private var opencvReady = false
 
     private val warnThreshold = 0.25
+
+    private val speedListener = object : LocationListener {
+        override fun onLocationChanged(loc: Location) {
+            val kmh = if (loc.hasSpeed()) loc.speed * 3.6f else 0f
+            speedView.text = "${kmh.roundToInt()} km/h"
+        }
+
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+    }
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
@@ -96,7 +117,8 @@ class MainActivity : ComponentActivity() {
             applicationContext,
             getSharedPreferences("osmdroid", MODE_PRIVATE)
         )
-        Configuration.getInstance().userAgentValue = packageName
+        Configuration.getInstance().userAgentValue =
+            "LaneReaderApp/1.0 (personal Android app, github.com/abagban90-code/LaneReader)"
 
         buildUi()
 
@@ -129,9 +151,9 @@ class MainActivity : ComponentActivity() {
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
         val dm = resources.displayMetrics
-        val screenW = maxOf(dm.widthPixels, dm.heightPixels)
+        screenW = maxOf(dm.widthPixels, dm.heightPixels)
         smallW = (screenW * 0.34).toInt()
-        largeW = (screenW * 0.62).toInt()
+        curW = smallW
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
@@ -145,24 +167,17 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(mapView, FrameLayout.LayoutParams(match, match))
 
-        // پنجره کوچیک خط‌خوان (با لمس بزرگ و کوچیک می‌شه)
+        // پنجره خط‌خوان: دو انگشت = بزرگ و کوچیک، یه انگشت = جابه‌جایی
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(0xFF333333.toInt())
             setPadding(4, 4, 4, 4)
-            setOnClickListener {
-                previewLarge = !previewLarge
-                val w = if (previewLarge) largeW else smallW
-                val p = layoutParams as FrameLayout.LayoutParams
-                p.width = w
-                p.height = w * 3 / 4 + 8
-                layoutParams = p
-            }
         }
         val previewParams = FrameLayout.LayoutParams(
             smallW, smallW * 3 / 4 + 8, Gravity.TOP or Gravity.END
         ).apply { setMargins(0, 24, 24, 0) }
         root.addView(imageView, previewParams)
+        setupPreviewGestures()
 
         statusView = TextView(this).apply {
             textSize = 22f
@@ -174,6 +189,21 @@ class MainActivity : ComponentActivity() {
         root.addView(
             statusView,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
+        )
+
+        // سرعت
+        speedView = TextView(this).apply {
+            textSize = 34f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(32, 12, 32, 12)
+            text = "-- km/h"
+        }
+        root.addView(
+            speedView,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(24, 0, 0, (72 * dm.density).toInt())
+            }
         )
 
         val bar = LinearLayout(this).apply {
@@ -208,9 +238,75 @@ class MainActivity : ComponentActivity() {
                 l.myLocation?.let { mapView.controller.animateTo(it) }
             }
         })
+        bar.addView(makeButton("ریست پنجره") {
+            curW = smallW
+            val p = imageView.layoutParams as FrameLayout.LayoutParams
+            p.width = smallW
+            p.height = smallW * 3 / 4 + 8
+            imageView.layoutParams = p
+            imageView.translationX = 0f
+            imageView.translationY = 0f
+        })
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
 
         setContentView(root)
+    }
+
+    private fun setupPreviewGestures() {
+        val minW = (screenW * 0.2).toInt()
+        val maxW = (screenW * 0.9).toInt()
+
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    curW = (curW * d.scaleFactor).toInt().coerceIn(minW, maxW)
+                    val p = imageView.layoutParams as FrameLayout.LayoutParams
+                    p.width = curW
+                    p.height = curW * 3 / 4 + 8
+                    imageView.layoutParams = p
+                    return true
+                }
+            }
+        )
+
+        var lastX = 0f
+        var lastY = 0f
+        var dragging = false
+
+        imageView.setOnTouchListener { v, ev ->
+            scaleDetector.onTouchEvent(ev)
+            if (!scaleDetector.isInProgress) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        lastX = ev.rawX
+                        lastY = ev.rawY
+                        dragging = true
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                        dragging = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (ev.pointerCount == 1) {
+                            if (!dragging) {
+                                lastX = ev.rawX
+                                lastY = ev.rawY
+                                dragging = true
+                            } else {
+                                v.translationX += ev.rawX - lastX
+                                v.translationY += ev.rawY - lastY
+                                lastX = ev.rawX
+                                lastY = ev.rawY
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
+                    }
+                }
+            }
+            true
+        }
     }
 
     private fun makeButton(label: String, onClick: () -> Unit): Button =
@@ -220,7 +316,7 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-    // ---------------- موقعیت روی نقشه ----------------
+    // ---------------- موقعیت و سرعت ----------------
 
     private fun enableLocation() {
         if (myLoc != null) return
@@ -235,6 +331,25 @@ class MainActivity : ComponentActivity() {
         }
         mapView.overlays.add(overlay)
         myLoc = overlay
+        startSpeed()
+    }
+
+    private fun startSpeed() {
+        try {
+            val lm = getSystemService(LOCATION_SERVICE) as LocationManager
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, speedListener)
+            locationManager = lm
+        } catch (e: Exception) {
+            Log.e(TAG, "speed updates failed", e)
+        }
+    }
+
+    private fun stopSpeed() {
+        try {
+            locationManager?.removeUpdates(speedListener)
+        } catch (e: Exception) {
+            Log.e(TAG, "stop speed failed", e)
+        }
     }
 
     // ---------------- دوربین ----------------
@@ -374,9 +489,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         mapView.onResume()
         myLoc?.enableMyLocation()
+        if (myLoc != null) startSpeed()
     }
 
     override fun onPause() {
+        stopSpeed()
         myLoc?.disableMyLocation()
         mapView.onPause()
         super.onPause()
