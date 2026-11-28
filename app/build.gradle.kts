@@ -27,11 +27,21 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    androidResources {
+        noCompress += "tflite"
+    }
+
+    packaging {
+        jniLibs {
+            pickFirsts += "**/libc++_shared.so"
+        }
+    }
 }
 
 dependencies {
     implementation("org.opencv:opencv:4.9.0")
-    implementation("org.osmdroid:osmdroid-android:6.1.20")
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.camera:camera-core:1.4.0")
     implementation("androidx.camera:camera-camera2:1.4.0")
