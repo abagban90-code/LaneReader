@@ -19,6 +19,13 @@ jobs:
         with:
           gradle-version: 8.10.2
 
+      - name: Download vehicle detection model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L --fail -o app/src/main/assets/efficientdet_lite0.tflite https://huggingface.co/litert-community/MediaPipe-ObjectDetector-EfficientDet-Lite0/resolve/main/efficientdet_lite0_int8.tflite
+          ls -l app/src/main/assets
+          test "$(stat -c%s app/src/main/assets/efficientdet_lite0.tflite)" -gt 1000000
+
       - name: Build debug APK
         run: gradle assembleDebug
 
