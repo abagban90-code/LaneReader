@@ -26,6 +26,11 @@ jobs:
           ls -l app/src/main/assets
           test "$(stat -c%s app/src/main/assets/efficientdet_lite0.tflite)" -gt 1000000
 
+      - name: Download lane detection model (optional)
+        run: |
+          curl -L --fail -o app/src/main/assets/twinlite.tflite https://huggingface.co/litert-community/TwinLiteNet-LiteRT/resolve/main/twinlite.tflite || rm -f app/src/main/assets/twinlite.tflite
+          ls -l app/src/main/assets
+
       - name: Build debug APK
         run: gradle assembleDebug
 
