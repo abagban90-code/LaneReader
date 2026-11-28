@@ -35,11 +35,11 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
+import org.opencv.core.Mat
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
@@ -47,7 +47,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
     private lateinit var distanceView: TextView
     private lateinit var alertView: TextView
-    private lateinit var speedView: TextView
+    private lateinit var speedo: SpeedometerView
+    private lateinit var aiButton: Button
 
     private var locationManager: LocationManager? = null
     private var speedEnabled = false
@@ -61,6 +62,8 @@ class MainActivity : ComponentActivity() {
     private var lastBeep = 0L
     private var lastCollisionBeep = 0L
 
+    @Volatile private var aiModel: AiLaneModel? = null
+    @Volatile private var useAi = false
     @Volatile private var videoRunning = false
     @Volatile private var zeroOffset = 0.0
     @Volatile private var lastOffset = Double.NaN
@@ -74,7 +77,7 @@ class MainActivity : ComponentActivity() {
         override fun onLocationChanged(loc: Location) {
             val mps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
             speedMps = mps
-            speedView.text = "${(mps * 3.6).roundToInt()} km/h"
+            speedo.setSpeed((mps * 3.6).toFloat())
         }
 
         override fun onProviderEnabled(provider: String) {}
@@ -126,6 +129,18 @@ class MainActivity : ComponentActivity() {
         opencvReady = OpenCVLoader.initLocal()
         if (!opencvReady) {
             statusView.text = "خطا: OpenCV بارگذاری نشد"
+        }
+
+        // مدل هوش مصنوعی خط (بارگذاری توی پس‌زمینه)
+        thread(name = "ai-lane-init") {
+            try {
+                val m = AiLaneModel(this)
+                aiModel = m
+                if (m.available && m.usingGpu) useAi = true
+            } catch (e: Throwable) {
+                Log.e(TAG, "ai init failed", e)
+            }
+            runOnUiThread { updateAiButton() }
         }
 
         val camOk = granted(Manifest.permission.CAMERA)
@@ -188,17 +203,13 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(top, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START))
 
-        speedView = TextView(this).apply {
-            textSize = 34f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xCC000000.toInt())
-            setPadding(32, 12, 32, 12)
-            text = "-- km/h"
-        }
+        // کیلومترشمار گرد
+        speedo = SpeedometerView(this)
+        val size = (190 * density).toInt()
         root.addView(
-            speedView,
-            FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply {
-                setMargins(24, 0, 0, (72 * density).toInt())
+            speedo,
+            FrameLayout.LayoutParams(size, size, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins((8 * density).toInt(), 0, 0, (64 * density).toInt())
             }
         )
 
@@ -222,6 +233,10 @@ class MainActivity : ComponentActivity() {
             }
         })
         bar.addView(makeButton("کالیبره فاصله") { calibrateDistance() })
+
+        aiButton = makeButton("خط: بارگذاری AI…") { toggleAi() }
+        bar.addView(aiButton)
+
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
 
         setContentView(root)
@@ -233,6 +248,34 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+    private fun updateAiButton() {
+        val m = aiModel
+        aiButton.text = when {
+            m == null -> "خط: بارگذاری AI…"
+            !m.available -> "خط: کلاسیک"
+            useAi -> "خط: AI " + (if (m.usingGpu) "(GPU)" else "(CPU)")
+            else -> "خط: کلاسیک"
+        }
+    }
+
+    private fun toggleAi() {
+        val m = aiModel
+        if (m == null) {
+            Toast.makeText(this, "مدل هنوز بارگذاری نشده", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!m.available) {
+            Toast.makeText(this, "مدل هوش مصنوعی خط پیدا یا بارگذاری نشد", Toast.LENGTH_LONG).show()
+            return
+        }
+        useAi = !useAi
+        laneDetector.reset()
+        updateAiButton()
+        if (useAi && !m.usingGpu) {
+            Toast.makeText(this, "GPU فعال نشد؛ روی CPU ممکنه کند باشه", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun calibrateDistance() {
         val v = lastVehicle
@@ -362,7 +405,21 @@ class MainActivity : ComponentActivity() {
             Bitmap.createScaledBitmap(src, maxW, src.height * maxW / src.width, true)
         } else src
 
-        val lane = laneDetector.process(bmp)
+        // خط جاده: هوش مصنوعی (اگه روشن باشه) یا کلاسیک
+        var aiMask: Mat? = null
+        if (useAi) {
+            try {
+                aiMask = aiModel?.laneMask(bmp)
+            } catch (e: Throwable) {
+                Log.e(TAG, "ai lane failed", e)
+            }
+        }
+        val aiUsed = aiMask != null
+        val lane = try {
+            laneDetector.process(bmp, aiMask)
+        } finally {
+            aiMask?.release()
+        }
 
         val vehicle = try {
             vehicleDetector?.detect(bmp)
@@ -379,7 +436,7 @@ class MainActivity : ComponentActivity() {
 
         runOnUiThread {
             imageView.setImageBitmap(lane.bitmap)
-            updateLaneStatus(lane)
+            updateLaneStatus(lane, aiUsed)
             updateCollisionUi(state)
         }
     }
@@ -419,30 +476,31 @@ class MainActivity : ComponentActivity() {
 
     // ---------------- نمایش وضعیت ----------------
 
-    private fun updateLaneStatus(r: LaneDetector.Result) {
+    private fun updateLaneStatus(r: LaneDetector.Result, aiUsed: Boolean) {
         lastOffset = r.offset
         val normal = 0xCC000000.toInt()
         val warn = 0xCCCC0000.toInt()
         val ok = 0xCC006600.toInt()
+        val tag = if (aiUsed) " · AI" else ""
 
         when {
             !r.hasAny -> {
                 statusView.setBackgroundColor(normal)
-                statusView.text = "خطی پیدا نشد"
+                statusView.text = "خطی پیدا نشد$tag"
             }
             r.offset.isNaN() -> {
                 statusView.setBackgroundColor(normal)
-                statusView.text = "فقط یک خط پیدا شد"
+                statusView.text = "فقط یک خط پیدا شد$tag"
             }
             else -> {
                 val o = r.offset - zeroOffset
                 if (abs(o) > warnThreshold) {
                     statusView.setBackgroundColor(warn)
-                    statusView.text = "⚠ خروج از لاین به " + (if (o > 0) "راست" else "چپ")
+                    statusView.text = "⚠ خروج از لاین به " + (if (o > 0) "راست" else "چپ") + tag
                     laneBeep()
                 } else {
                     statusView.setBackgroundColor(ok)
-                    statusView.text = "✓ داخل لاین"
+                    statusView.text = "✓ داخل لاین$tag"
                 }
             }
         }
@@ -524,6 +582,7 @@ class MainActivity : ComponentActivity() {
         videoRunning = false
         tone?.release()
         analysisExecutor.shutdown()
+        aiModel?.close()
         super.onDestroy()
     }
 
