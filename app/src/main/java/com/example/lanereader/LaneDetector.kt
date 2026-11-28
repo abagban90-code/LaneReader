@@ -13,12 +13,19 @@ import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * تشخیص خط لاین. دو روش:
+ * ۱) کلاسیک: رنگ سفید/زرد + لبه‌یاب تطبیقی (Canny)
+ * ۲) هوش مصنوعی: ماسک خط جاده از مدل TwinLiteNet (اگه aiMask داده بشه)
+ * بعد از هر دو، ناحیه ذوزنقه‌ای جلوی ماشین + Hough، خط چپ و راست جدا و بین فریم‌ها نرم می‌شن.
+ */
 class LaneDetector {
 
     data class Result(
         val bitmap: Bitmap,
         val hasLeft: Boolean,
         val hasRight: Boolean,
+        /** فاصله ماشین از وسط لاین بر حسب عرض لاین. مثبت = متمایل به راست. NaN = نامعتبر */
         val offset: Double
     ) {
         val hasAny: Boolean get() = hasLeft || hasRight
@@ -35,14 +42,19 @@ class LaneDetector {
     private val right = Track()
     private val smooth = 0.3
 
-    private val roiTopRatio = 0.60
-    private val cannyLow = 50.0
-    private val cannyHigh = 150.0
-    private val houghThreshold = 25
-    private val houghMinLength = 30.0
-    private val houghMaxGap = 20.0
-    private val minAbsSlope = 0.4
+    // ---- پارامترهایی که ممکنه لازم باشه تنظیم کنید ----
+    private val roiTopRatio = 0.58        // بالای ناحیه جستجو (نسبت به ارتفاع تصویر)
+    private val roiBottomRatio = 0.95     // پایین ناحیه جستجو (کاپوت بیرون می‌مونه)
+    private val roiTopHalfWidth = 0.08    // نصف عرض بالای ناحیه (نسبت به عرض تصویر)
+    private val houghThreshold = 20
+    private val houghMinLength = 25.0
+    private val houghMaxGap = 25.0
+    private val aiHoughThreshold = 15
+    private val aiHoughMinLength = 20.0
+    private val minAbsSlope = 0.35
     private val maxAbsSlope = 3.0
+    private val whiteMinLight = 170.0     // حداقل روشنایی برای خط سفید (۰ تا ۲۵۵)
+    private val paintMinRatio = 0.003     // حداقل سهم پیکسل رنگی برای استفاده از فیلتر رنگ
 
     @Synchronized
     fun reset() {
@@ -51,38 +63,95 @@ class LaneDetector {
     }
 
     @Synchronized
-    fun process(src: Bitmap): Result {
+    fun process(src: Bitmap, aiMask: Mat? = null): Result {
         val w = src.width
         val h = src.height
+        val useAi = aiMask != null && aiMask.rows() == h && aiMask.cols() == w
 
-        val rgba = Mat()
-        val gray = Mat()
-        val edges = Mat()
-        val mask = Mat.zeros(h, w, CvType.CV_8UC1)
-        val masked = Mat()
-        val lines = Mat()
-        val overlay = Mat()
+        val mats = ArrayList<Mat>()
+        fun newMat(): Mat {
+            val m = Mat()
+            mats.add(m)
+            return m
+        }
 
         try {
+            val rgba = newMat()
             Utils.bitmapToMat(src, rgba)
-            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-            Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
-            Imgproc.Canny(gray, edges, cannyLow, cannyHigh)
 
-            val yBottom = h.toDouble()
+            // ناحیه جستجو
+            val yBottom = h * roiBottomRatio
             val yTop = h * roiTopRatio
+            val cx = w / 2.0
             val roi = MatOfPoint(
                 Point(w * 0.02, yBottom),
-                Point(w * 0.42, yTop),
-                Point(w * 0.58, yTop),
+                Point(cx - w * roiTopHalfWidth, yTop),
+                Point(cx + w * roiTopHalfWidth, yTop),
                 Point(w * 0.98, yBottom)
             )
+            mats.add(roi)
+            val mask = Mat.zeros(h, w, CvType.CV_8UC1)
+            mats.add(mask)
             Imgproc.fillPoly(mask, listOf(roi), Scalar(255.0))
-            Core.bitwise_and(edges, mask, masked)
 
+            val candidate = newMat()
+            var thr = houghThreshold
+            var minLen = houghMinLength
+
+            if (useAi && aiMask != null) {
+                // روش هوش مصنوعی: ماسک خط جاده داخل ناحیه جستجو
+                Core.bitwise_and(aiMask, mask, candidate)
+                thr = aiHoughThreshold
+                minLen = aiHoughMinLength
+            } else {
+                // روش کلاسیک
+                val rgb = newMat()
+                Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+                val hls = newMat()
+                Imgproc.cvtColor(rgb, hls, Imgproc.COLOR_RGB2HLS)
+
+                val white = newMat()
+                Core.inRange(
+                    hls, Scalar(0.0, whiteMinLight, 0.0), Scalar(180.0, 255.0, 100.0), white
+                )
+                val yellow = newMat()
+                Core.inRange(
+                    hls, Scalar(15.0, 80.0, 80.0), Scalar(40.0, 255.0, 255.0), yellow
+                )
+                val paint = newMat()
+                Core.bitwise_or(white, yellow, paint)
+
+                val gray = newMat()
+                Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
+                val meanV = Core.mean(gray).`val`[0]
+                val cannyLow = (0.66 * meanV).coerceIn(30.0, 100.0)
+                val cannyHigh = (1.33 * meanV).coerceIn(90.0, 200.0)
+                val edges = newMat()
+                Imgproc.Canny(gray, edges, cannyLow, cannyHigh)
+
+                val paintRoi = newMat()
+                Core.bitwise_and(paint, mask, paintRoi)
+                val paintCount = Core.countNonZero(paintRoi)
+                if (paintCount > w * h * paintMinRatio) {
+                    val kernel = Imgproc.getStructuringElement(
+                        Imgproc.MORPH_RECT, Size(7.0, 7.0)
+                    )
+                    mats.add(kernel)
+                    val dil = newMat()
+                    Imgproc.dilate(paintRoi, dil, kernel)
+                    val near = newMat()
+                    Core.bitwise_and(edges, dil, near)
+                    Core.bitwise_and(near, mask, candidate)
+                } else {
+                    Core.bitwise_and(edges, mask, candidate)
+                }
+            }
+
+            val lines = newMat()
             Imgproc.HoughLinesP(
-                masked, lines, 1.0, Math.PI / 180.0,
-                houghThreshold, houghMinLength, houghMaxGap
+                candidate, lines, 1.0, Math.PI / 180.0,
+                thr, minLen, houghMaxGap
             )
 
             var lM = 0.0; var lB = 0.0; var lW = 0.0
@@ -97,10 +166,12 @@ class LaneDetector {
                 if (am < minAbsSlope || am > maxAbsSlope) continue
                 val b = y1 - m * x1
                 val len = hypot(x2 - x1, y2 - y1)
-                val cx = (x1 + x2) / 2.0
-                if (m < 0 && cx < w / 2.0) {
+                val sx = (x1 + x2) / 2.0
+                val xBottom = (yBottom - b) / m
+                // در تصویر محور y به سمت پایینه: خط چپ شیب منفی و خط راست شیب مثبت داره
+                if (m < 0 && sx < cx && xBottom > -w * 0.3 && xBottom < w * 0.5) {
                     lM += m * len; lB += b * len; lW += len
-                } else if (m > 0 && cx > w / 2.0) {
+                } else if (m > 0 && sx > cx && xBottom > w * 0.5 && xBottom < w * 1.3) {
                     rM += m * len; rB += b * len; rW += len
                 }
             }
@@ -117,17 +188,19 @@ class LaneDetector {
                 val xr = xAt(right, yBottom)
                 val laneW = xr - xl
                 if (laneW > w * 0.2) {
-                    offset = (w / 2.0 - (xl + xr) / 2.0) / laneW
+                    offset = (cx - (xl + xr) / 2.0) / laneW
                 }
 
+                // رنگ سبز نیمه‌شفاف روی لاین
+                val overlay = newMat()
                 rgba.copyTo(overlay)
                 val poly = MatOfPoint(
                     Point(xl, yBottom), Point(xAt(left, yTop), yTop),
                     Point(xAt(right, yTop), yTop), Point(xr, yBottom)
                 )
+                mats.add(poly)
                 Imgproc.fillPoly(overlay, listOf(poly), Scalar(0.0, 255.0, 0.0, 255.0))
                 Core.addWeighted(overlay, 0.35, rgba, 0.65, 0.0, rgba)
-                poly.release()
             }
 
             val lineColor = Scalar(255.0, 200.0, 0.0, 255.0)
@@ -144,15 +217,14 @@ class LaneDetector {
                 )
             }
 
+            // مرز ناحیه‌ای که برنامه دنبال خط می‌گرده (برای تنظیم جای گوشی)
             Imgproc.polylines(rgba, listOf(roi), true, Scalar(255.0, 255.0, 0.0, 120.0), 1)
-            roi.release()
 
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, out)
             return Result(out, hasL, hasR, offset)
         } finally {
-            rgba.release(); gray.release(); edges.release(); mask.release()
-            masked.release(); lines.release(); overlay.release()
+            for (m in mats) m.release()
         }
     }
 
