@@ -3,8 +3,10 @@ package com.example.lanereader
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -16,8 +18,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.ScaleGestureDetector
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
@@ -34,13 +35,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
-import org.osmdroid.config.Configuration
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory
-import org.osmdroid.util.GeoPoint
-import org.osmdroid.views.CustomZoomButtonsController
-import org.osmdroid.views.MapView
-import org.osmdroid.views.overlay.mylocation.GpsMyLocationProvider
-import org.osmdroid.views.overlay.mylocation.MyLocationNewOverlay
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -48,33 +43,38 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var mapView: MapView
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
+    private lateinit var distanceView: TextView
+    private lateinit var alertView: TextView
     private lateinit var speedView: TextView
-    private var myLoc: MyLocationNewOverlay? = null
-    private var locationManager: LocationManager? = null
 
-    private val detector = LaneDetector()
+    private var locationManager: LocationManager? = null
+    private var speedEnabled = false
+
+    private val laneDetector = LaneDetector()
+    private var vehicleDetector: VehicleDetector? = null
+    private val warner = CollisionWarner()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
+
     private var tone: ToneGenerator? = null
     private var lastBeep = 0L
-
-    private var screenW = 0
-    private var smallW = 0
-    private var curW = 0
+    private var lastCollisionBeep = 0L
 
     @Volatile private var videoRunning = false
     @Volatile private var zeroOffset = 0.0
     @Volatile private var lastOffset = Double.NaN
     @Volatile private var opencvReady = false
+    @Volatile private var speedMps = 0.0
+    @Volatile private var lastVehicle: VehicleDetector.Vehicle? = null
 
     private val warnThreshold = 0.25
 
     private val speedListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
-            val kmh = if (loc.hasSpeed()) loc.speed * 3.6f else 0f
-            speedView.text = "${kmh.roundToInt()} km/h"
+            val mps = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+            speedMps = mps
+            speedView.text = "${(mps * 3.6).roundToInt()} km/h"
         }
 
         override fun onProviderEnabled(provider: String) {}
@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
             if (res[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                 res[Manifest.permission.ACCESS_COARSE_LOCATION] == true
             ) {
-                enableLocation()
+                startSpeed()
             }
         }
 
@@ -113,14 +113,15 @@ class MainActivity : ComponentActivity() {
             null
         }
 
-        Configuration.getInstance().load(
-            applicationContext,
-            getSharedPreferences("osmdroid", MODE_PRIVATE)
-        )
-        Configuration.getInstance().userAgentValue =
-            "LaneReaderApp/1.0 (personal Android app, github.com/abagban90-code/LaneReader)"
-
         buildUi()
+
+        val vd = VehicleDetector(this)
+        val savedFocal = getSharedPreferences("lane", MODE_PRIVATE).getFloat("focalRatio", 0f)
+        if (savedFocal > 0f) vd.focalRatio = savedFocal.toDouble()
+        vehicleDetector = vd
+        if (!vd.available) {
+            distanceView.text = "تشخیص ماشین فعال نشد (مدل بارگذاری نشد)"
+        }
 
         opencvReady = OpenCVLoader.initLocal()
         if (!opencvReady) {
@@ -132,7 +133,7 @@ class MainActivity : ComponentActivity() {
             granted(Manifest.permission.ACCESS_COARSE_LOCATION)
 
         if (camOk && opencvReady) startCamera()
-        if (locOk) enableLocation()
+        if (locOk) startSpeed()
 
         val missing = mutableListOf<String>()
         if (!camOk) missing += Manifest.permission.CAMERA
@@ -146,38 +147,17 @@ class MainActivity : ComponentActivity() {
     private fun granted(p: String): Boolean =
         ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
+    // ---------------- رابط کاربری ----------------
+
     private fun buildUi() {
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
-
-        val dm = resources.displayMetrics
-        screenW = maxOf(dm.widthPixels, dm.heightPixels)
-        smallW = (screenW * 0.34).toInt()
-        curW = smallW
+        val density = resources.displayMetrics.density
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        // نقشه (لایه پایین)
-        mapView = MapView(this).apply {
-            setTileSource(TileSourceFactory.MAPNIK)
-            setMultiTouchControls(true)
-            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
-            controller.setZoom(13.0)
-            controller.setCenter(GeoPoint(35.6892, 51.3890))
-        }
-        root.addView(mapView, FrameLayout.LayoutParams(match, match))
-
-        // پنجره خط‌خوان: دو انگشت = بزرگ و کوچیک، یه انگشت = جابه‌جایی
-        imageView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(0xFF333333.toInt())
-            setPadding(4, 4, 4, 4)
-        }
-        val previewParams = FrameLayout.LayoutParams(
-            smallW, smallW * 3 / 4 + 8, Gravity.TOP or Gravity.END
-        ).apply { setMargins(0, 24, 24, 0) }
-        root.addView(imageView, previewParams)
-        setupPreviewGestures()
+        imageView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        root.addView(imageView, FrameLayout.LayoutParams(match, match))
 
         statusView = TextView(this).apply {
             textSize = 22f
@@ -186,12 +166,28 @@ class MainActivity : ComponentActivity() {
             setPadding(32, 16, 32, 16)
             text = "در حال شروع..."
         }
-        root.addView(
-            statusView,
-            FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
-        )
+        distanceView = TextView(this).apply {
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(32, 10, 32, 10)
+            text = "ماشین جلو: —"
+        }
+        alertView = TextView(this).apply {
+            textSize = 26f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xEECC0000.toInt())
+            setPadding(32, 16, 32, 16)
+            visibility = View.GONE
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusView)
+            addView(distanceView)
+            addView(alertView)
+        }
+        root.addView(top, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START))
 
-        // سرعت
         speedView = TextView(this).apply {
             textSize = 34f
             setTextColor(Color.WHITE)
@@ -202,7 +198,7 @@ class MainActivity : ComponentActivity() {
         root.addView(
             speedView,
             FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply {
-                setMargins(24, 0, 0, (72 * dm.density).toInt())
+                setMargins(24, 0, 0, (72 * density).toInt())
             }
         )
 
@@ -212,10 +208,11 @@ class MainActivity : ComponentActivity() {
         }
         bar.addView(makeButton("دوربین") {
             stopVideo()
-            detector.reset()
+            laneDetector.reset()
+            warner.reset()
         })
         bar.addView(makeButton("ویدیو") { pickVideo.launch("video/*") })
-        bar.addView(makeButton("کالیبره") {
+        bar.addView(makeButton("کالیبره لاین") {
             val o = lastOffset
             if (o.isNaN()) {
                 Toast.makeText(this, "هنوز هر دو خط پیدا نشده", Toast.LENGTH_SHORT).show()
@@ -224,89 +221,10 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "وسط لاین تنظیم شد", Toast.LENGTH_SHORT).show()
             }
         })
-        bar.addView(makeButton("موقعیت من") {
-            val l = myLoc
-            if (l == null) {
-                askPermissions.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    )
-                )
-            } else {
-                l.enableFollowLocation()
-                l.myLocation?.let { mapView.controller.animateTo(it) }
-            }
-        })
-        bar.addView(makeButton("ریست پنجره") {
-            curW = smallW
-            val p = imageView.layoutParams as FrameLayout.LayoutParams
-            p.width = smallW
-            p.height = smallW * 3 / 4 + 8
-            imageView.layoutParams = p
-            imageView.translationX = 0f
-            imageView.translationY = 0f
-        })
+        bar.addView(makeButton("کالیبره فاصله") { calibrateDistance() })
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
 
         setContentView(root)
-    }
-
-    private fun setupPreviewGestures() {
-        val minW = (screenW * 0.2).toInt()
-        val maxW = (screenW * 0.9).toInt()
-
-        val scaleDetector = ScaleGestureDetector(
-            this,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScale(d: ScaleGestureDetector): Boolean {
-                    curW = (curW * d.scaleFactor).toInt().coerceIn(minW, maxW)
-                    val p = imageView.layoutParams as FrameLayout.LayoutParams
-                    p.width = curW
-                    p.height = curW * 3 / 4 + 8
-                    imageView.layoutParams = p
-                    return true
-                }
-            }
-        )
-
-        var lastX = 0f
-        var lastY = 0f
-        var dragging = false
-
-        imageView.setOnTouchListener { v, ev ->
-            scaleDetector.onTouchEvent(ev)
-            if (!scaleDetector.isInProgress) {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        lastX = ev.rawX
-                        lastY = ev.rawY
-                        dragging = true
-                    }
-                    MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
-                        dragging = false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (ev.pointerCount == 1) {
-                            if (!dragging) {
-                                lastX = ev.rawX
-                                lastY = ev.rawY
-                                dragging = true
-                            } else {
-                                v.translationX += ev.rawX - lastX
-                                v.translationY += ev.rawY - lastY
-                                lastX = ev.rawX
-                                lastY = ev.rawY
-                            }
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        dragging = false
-                    }
-                }
-            }
-            true
-        }
     }
 
     private fun makeButton(label: String, onClick: () -> Unit): Button =
@@ -316,29 +234,34 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-    // ---------------- موقعیت و سرعت ----------------
-
-    private fun enableLocation() {
-        if (myLoc != null) return
-        val overlay = MyLocationNewOverlay(GpsMyLocationProvider(this), mapView)
-        overlay.enableMyLocation()
-        overlay.enableFollowLocation()
-        overlay.runOnFirstFix {
-            runOnUiThread {
-                mapView.controller.setZoom(17.0)
-                overlay.myLocation?.let { mapView.controller.animateTo(it) }
-            }
+    private fun calibrateDistance() {
+        val v = lastVehicle
+        val vd = vehicleDetector
+        if (v == null || vd == null) {
+            Toast.makeText(this, "ماشینی جلو شناسایی نشده", Toast.LENGTH_SHORT).show()
+            return
         }
-        mapView.overlays.add(overlay)
-        myLoc = overlay
-        startSpeed()
+        val labels = arrayOf("۵ متر", "۱۰ متر", "۱۵ متر", "۲۰ متر")
+        val meters = doubleArrayOf(5.0, 10.0, 15.0, 20.0)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("فاصله واقعی ماشین جلویی چقدره؟")
+            .setItems(labels) { _, which ->
+                vd.calibrate(v, meters[which])
+                getSharedPreferences("lane", MODE_PRIVATE).edit()
+                    .putFloat("focalRatio", vd.focalRatio.toFloat()).apply()
+                Toast.makeText(this, "فاصله کالیبره شد", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
+
+    // ---------------- سرعت (GPS) ----------------
 
     private fun startSpeed() {
         try {
             val lm = getSystemService(LOCATION_SERVICE) as LocationManager
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, speedListener)
             locationManager = lm
+            speedEnabled = true
         } catch (e: Exception) {
             Log.e(TAG, "speed updates failed", e)
         }
@@ -383,7 +306,7 @@ class MainActivity : ComponentActivity() {
                 val m = Matrix().apply { postRotate(rot.toFloat()) }
                 bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             }
-            show(analyze(bmp))
+            processFrame(bmp, SystemClock.elapsedRealtime(), true)
         } catch (e: Exception) {
             Log.e(TAG, "frame failed", e)
         } finally {
@@ -395,7 +318,8 @@ class MainActivity : ComponentActivity() {
 
     private fun startVideo(uri: Uri) {
         stopVideo()
-        detector.reset()
+        laneDetector.reset()
+        warner.reset()
         videoRunning = true
         thread(name = "video-frames") {
             val retriever = MediaMetadataRetriever()
@@ -407,11 +331,14 @@ class MainActivity : ComponentActivity() {
                 if (durationMs <= 0) return@thread
                 var t = 0L
                 while (videoRunning) {
-                    if (t > durationMs) t = 0L
+                    if (t > durationMs) {
+                        t = 0L
+                        warner.reset()
+                    }
                     val frame = retriever.getFrameAtTime(
                         t * 1000, MediaMetadataRetriever.OPTION_CLOSEST
                     )
-                    if (frame != null) show(analyze(frame))
+                    if (frame != null) processFrame(frame, t, false)
                     t += 80
                 }
             } catch (e: Exception) {
@@ -427,24 +354,72 @@ class MainActivity : ComponentActivity() {
         videoRunning = false
     }
 
-    // ---------------- پردازش و نمایش ----------------
+    // ---------------- پردازش هر فریم ----------------
 
-    private fun analyze(src: Bitmap): LaneDetector.Result {
+    private fun processFrame(src: Bitmap, timeMs: Long, useGpsSpeed: Boolean) {
         val maxW = 640
         val bmp = if (src.width > maxW) {
             Bitmap.createScaledBitmap(src, maxW, src.height * maxW / src.width, true)
         } else src
-        return detector.process(bmp)
-    }
 
-    private fun show(r: LaneDetector.Result) {
+        val lane = laneDetector.process(bmp)
+
+        val vehicle = try {
+            vehicleDetector?.detect(bmp)
+        } catch (e: Exception) {
+            Log.e(TAG, "vehicle detect failed", e)
+            null
+        }
+        lastVehicle = vehicle
+
+        val own = if (useGpsSpeed) speedMps else 0.0
+        val state = warner.update(vehicle?.distanceM, timeMs, own)
+
+        drawVehicle(lane.bitmap, vehicle, state)
+
         runOnUiThread {
-            imageView.setImageBitmap(r.bitmap)
-            updateStatus(r)
+            imageView.setImageBitmap(lane.bitmap)
+            updateLaneStatus(lane)
+            updateCollisionUi(state)
         }
     }
 
-    private fun updateStatus(r: LaneDetector.Result) {
+    private fun drawVehicle(
+        bmp: Bitmap,
+        v: VehicleDetector.Vehicle?,
+        st: CollisionWarner.State
+    ) {
+        if (v == null) return
+        val col = when (st.level) {
+            CollisionWarner.Level.DANGER -> Color.RED
+            CollisionWarner.Level.CAUTION -> 0xFFFFA500.toInt()
+            else -> Color.WHITE
+        }
+        val canvas = Canvas(bmp)
+        val boxPaint = Paint().apply {
+            color = col
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        }
+        canvas.drawRect(v.box, boxPaint)
+        val textPaint = Paint().apply {
+            color = col
+            style = Paint.Style.FILL
+            textSize = 26f
+            isFakeBoldText = true
+        }
+        val d = st.distanceM ?: v.distanceM
+        canvas.drawText(
+            String.format(Locale.US, "%.1f m", d),
+            v.box.left,
+            maxOf(26f, v.box.top - 6f),
+            textPaint
+        )
+    }
+
+    // ---------------- نمایش وضعیت ----------------
+
+    private fun updateLaneStatus(r: LaneDetector.Result) {
         lastOffset = r.offset
         val normal = 0xCC000000.toInt()
         val warn = 0xCCCC0000.toInt()
@@ -464,7 +439,7 @@ class MainActivity : ComponentActivity() {
                 if (abs(o) > warnThreshold) {
                     statusView.setBackgroundColor(warn)
                     statusView.text = "⚠ خروج از لاین به " + (if (o > 0) "راست" else "چپ")
-                    beep()
+                    laneBeep()
                 } else {
                     statusView.setBackgroundColor(ok)
                     statusView.text = "✓ داخل لاین"
@@ -473,7 +448,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun beep() {
+    private fun updateCollisionUi(st: CollisionWarner.State) {
+        if (vehicleDetector?.available != true) return
+
+        val d = st.distanceM
+        if (d == null) {
+            distanceView.text = "ماشین جلو: —"
+            alertView.visibility = View.GONE
+            return
+        }
+
+        val ttc = st.ttcS
+        val ttcText = if (ttc != null) {
+            " | برخورد تا " + String.format(Locale.US, "%.1f", ttc) + " ثانیه"
+        } else ""
+        distanceView.text = "ماشین جلو: " + String.format(Locale.US, "%.0f", d) + " متر" + ttcText
+
+        when (st.level) {
+            CollisionWarner.Level.DANGER -> {
+                alertView.visibility = View.VISIBLE
+                alertView.setBackgroundColor(0xEECC0000.toInt())
+                alertView.text = "⚠ خطر برخورد! ترمز کنید"
+                collisionBeep(true)
+            }
+            CollisionWarner.Level.CAUTION -> {
+                alertView.visibility = View.VISIBLE
+                alertView.setBackgroundColor(0xEEE08A00.toInt())
+                alertView.text = "⚠ فاصله کم"
+                collisionBeep(false)
+            }
+            CollisionWarner.Level.NONE -> {
+                alertView.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun laneBeep() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastBeep < 1200) return
         lastBeep = now
@@ -483,19 +493,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun collisionBeep(danger: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val gap = if (danger) 500L else 1500L
+        if (now - lastCollisionBeep < gap) return
+        lastCollisionBeep = now
+        try {
+            tone?.startTone(
+                if (danger) ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD
+                else ToneGenerator.TONE_PROP_BEEP,
+                400
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     // ---------------- چرخه عمر ----------------
 
     override fun onResume() {
         super.onResume()
-        mapView.onResume()
-        myLoc?.enableMyLocation()
-        if (myLoc != null) startSpeed()
+        if (speedEnabled) startSpeed()
     }
 
     override fun onPause() {
         stopSpeed()
-        myLoc?.disableMyLocation()
-        mapView.onPause()
         super.onPause()
     }
 
@@ -503,7 +524,6 @@ class MainActivity : ComponentActivity() {
         videoRunning = false
         tone?.release()
         analysisExecutor.shutdown()
-        mapView.onDetach()
         super.onDestroy()
     }
 
