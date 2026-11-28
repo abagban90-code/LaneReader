@@ -29,19 +29,32 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.mylocation.GpsMyLocationProvider
+import org.osmdroid.views.overlay.mylocation.MyLocationNewOverlay
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var mapView: MapView
     private lateinit var imageView: ImageView
     private lateinit var statusView: TextView
+    private var myLoc: MyLocationNewOverlay? = null
 
     private val detector = LaneDetector()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var tone: ToneGenerator? = null
     private var lastBeep = 0L
+
+    private var smallW = 0
+    private var largeW = 0
+    private var previewLarge = false
 
     @Volatile private var videoRunning = false
     @Volatile private var zeroOffset = 0.0
@@ -50,10 +63,18 @@ class MainActivity : ComponentActivity() {
 
     private val warnThreshold = 0.25
 
-    private val askCamera =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-            if (ok) startCamera()
-            else statusView.text = "اجازه دوربین داده نشد. می‌تونید دکمه «ویدیو» رو امتحان کنید."
+    private val askPermissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+            if (res[Manifest.permission.CAMERA] == true) {
+                if (opencvReady) startCamera()
+            } else if (res.containsKey(Manifest.permission.CAMERA)) {
+                statusView.text = "اجازه دوربین داده نشد. می‌تونید دکمه «ویدیو» رو امتحان کنید."
+            }
+            if (res[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                res[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            ) {
+                enableLocation()
+            }
         }
 
     private val pickVideo =
@@ -71,31 +92,77 @@ class MainActivity : ComponentActivity() {
             null
         }
 
+        Configuration.getInstance().load(
+            applicationContext,
+            getSharedPreferences("osmdroid", MODE_PRIVATE)
+        )
+        Configuration.getInstance().userAgentValue = packageName
+
         buildUi()
 
         opencvReady = OpenCVLoader.initLocal()
         if (!opencvReady) {
             statusView.text = "خطا: OpenCV بارگذاری نشد"
-            return
         }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
-        } else {
-            askCamera.launch(Manifest.permission.CAMERA)
+        val camOk = granted(Manifest.permission.CAMERA)
+        val locOk = granted(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            granted(Manifest.permission.ACCESS_COARSE_LOCATION)
+
+        if (camOk && opencvReady) startCamera()
+        if (locOk) enableLocation()
+
+        val missing = mutableListOf<String>()
+        if (!camOk) missing += Manifest.permission.CAMERA
+        if (!locOk) {
+            missing += Manifest.permission.ACCESS_FINE_LOCATION
+            missing += Manifest.permission.ACCESS_COARSE_LOCATION
         }
+        if (missing.isNotEmpty()) askPermissions.launch(missing.toTypedArray())
     }
+
+    private fun granted(p: String): Boolean =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
     private fun buildUi() {
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
+        val dm = resources.displayMetrics
+        val screenW = maxOf(dm.widthPixels, dm.heightPixels)
+        smallW = (screenW * 0.34).toInt()
+        largeW = (screenW * 0.62).toInt()
+
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        imageView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        root.addView(imageView, FrameLayout.LayoutParams(match, match))
+        // نقشه (لایه پایین)
+        mapView = MapView(this).apply {
+            setTileSource(TileSourceFactory.MAPNIK)
+            setMultiTouchControls(true)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+            controller.setZoom(13.0)
+            controller.setCenter(GeoPoint(35.6892, 51.3890))
+        }
+        root.addView(mapView, FrameLayout.LayoutParams(match, match))
+
+        // پنجره کوچیک خط‌خوان (با لمس بزرگ و کوچیک می‌شه)
+        imageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(0xFF333333.toInt())
+            setPadding(4, 4, 4, 4)
+            setOnClickListener {
+                previewLarge = !previewLarge
+                val w = if (previewLarge) largeW else smallW
+                val p = layoutParams as FrameLayout.LayoutParams
+                p.width = w
+                p.height = w * 3 / 4 + 8
+                layoutParams = p
+            }
+        }
+        val previewParams = FrameLayout.LayoutParams(
+            smallW, smallW * 3 / 4 + 8, Gravity.TOP or Gravity.END
+        ).apply { setMargins(0, 24, 24, 0) }
+        root.addView(imageView, previewParams)
 
         statusView = TextView(this).apply {
             textSize = 22f
@@ -127,6 +194,20 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "وسط لاین تنظیم شد", Toast.LENGTH_SHORT).show()
             }
         })
+        bar.addView(makeButton("موقعیت من") {
+            val l = myLoc
+            if (l == null) {
+                askPermissions.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            } else {
+                l.enableFollowLocation()
+                l.myLocation?.let { mapView.controller.animateTo(it) }
+            }
+        })
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
 
         setContentView(root)
@@ -138,6 +219,25 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+    // ---------------- موقعیت روی نقشه ----------------
+
+    private fun enableLocation() {
+        if (myLoc != null) return
+        val overlay = MyLocationNewOverlay(GpsMyLocationProvider(this), mapView)
+        overlay.enableMyLocation()
+        overlay.enableFollowLocation()
+        overlay.runOnFirstFix {
+            runOnUiThread {
+                mapView.controller.setZoom(17.0)
+                overlay.myLocation?.let { mapView.controller.animateTo(it) }
+            }
+        }
+        mapView.overlays.add(overlay)
+        myLoc = overlay
+    }
+
+    // ---------------- دوربین ----------------
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
@@ -176,6 +276,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------------- ویدیوی ضبط‌شده ----------------
+
     private fun startVideo(uri: Uri) {
         stopVideo()
         detector.reset()
@@ -209,6 +311,8 @@ class MainActivity : ComponentActivity() {
     private fun stopVideo() {
         videoRunning = false
     }
+
+    // ---------------- پردازش و نمایش ----------------
 
     private fun analyze(src: Bitmap): LaneDetector.Result {
         val maxW = 640
@@ -264,10 +368,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------------- چرخه عمر ----------------
+
+    override fun onResume() {
+        super.onResume()
+        mapView.onResume()
+        myLoc?.enableMyLocation()
+    }
+
+    override fun onPause() {
+        myLoc?.disableMyLocation()
+        mapView.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         videoRunning = false
         tone?.release()
         analysisExecutor.shutdown()
+        mapView.onDetach()
         super.onDestroy()
     }
 
