@@ -68,7 +68,7 @@ class VehicleDetector(context: Context) {
             val box = det.boundingBox()
             val cx = box.centerX()
             if (cx < w * 0.28f || cx > w * 0.72f) continue
-            if (box.width() < w * 0.05f) continue
+            if (box.width() < w * 0.04f) continue
             val dist = realW * focalRatio * w / box.width()
             val v = Vehicle(RectF(box), name, cat.score(), realW, w, dist)
             if (best == null || v.box.bottom > best.box.bottom) best = v
@@ -88,7 +88,9 @@ class VehicleDetector(context: Context) {
 }
 
 /**
- * هشدار برخورد: از تغییر فاصله، سرعت نزدیک شدن و زمان تا برخورد (TTC) رو حساب می‌کنه.
+ * هشدار برخورد:
+ * ۱) زمان تا برخورد (TTC) از تغییر فاصله
+ * ۲) فاصله زمانی تا ماشین جلو (headway) از سرعت GPS خودتون، وقتی در حرکت هستید
  */
 class CollisionWarner {
 
@@ -130,9 +132,13 @@ class CollisionWarner {
         lastSeenT = timeMs
 
         val ttc: Double? = if (closing > 0.5) smoothD / closing else null
-        val danger = (ttc != null && ttc < 2.0) || (ownSpeedMps > 5.0 && smoothD < 5.0)
-        val caution = (ttc != null && ttc < 3.5) ||
-            (ownSpeedMps > 5.0 && smoothD / ownSpeedMps < 1.0)
+        val headway: Double? =
+            if (ownSpeedMps >= MOVING_MPS) smoothD / ownSpeedMps else null
+
+        val danger = (ttc != null && ttc < TTC_DANGER) ||
+            (headway != null && headway < HEADWAY_DANGER)
+        val caution = (ttc != null && ttc < TTC_CAUTION) ||
+            (headway != null && headway < HEADWAY_CAUTION)
 
         val level = when {
             danger -> Level.DANGER
@@ -140,5 +146,14 @@ class CollisionWarner {
             else -> Level.NONE
         }
         return State(level, smoothD, ttc)
+    }
+
+    companion object {
+        // اگه هشدارها زیاد یا کم بود، این عددها رو تغییر بدید
+        private const val MOVING_MPS = 4.0        // حدود ۱۴ km/h
+        private const val HEADWAY_DANGER = 0.7    // ثانیه
+        private const val HEADWAY_CAUTION = 1.2   // ثانیه
+        private const val TTC_DANGER = 2.0        // ثانیه
+        private const val TTC_CAUTION = 3.5       // ثانیه
     }
 }
