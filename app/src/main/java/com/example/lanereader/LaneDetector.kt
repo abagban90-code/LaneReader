@@ -17,7 +17,6 @@ import kotlin.math.hypot
  * تشخیص خط لاین. دو روش:
  * ۱) کلاسیک: رنگ سفید/زرد + لبه‌یاب تطبیقی (Canny)
  * ۲) هوش مصنوعی: ماسک خط جاده از مدل TwinLiteNet (اگه aiMask داده بشه)
- * بعد از هر دو، ناحیه ذوزنقه‌ای جلوی ماشین + Hough، خط چپ و راست جدا و بین فریم‌ها نرم می‌شن.
  */
 class LaneDetector {
 
@@ -26,7 +25,10 @@ class LaneDetector {
         val hasLeft: Boolean,
         val hasRight: Boolean,
         /** فاصله ماشین از وسط لاین بر حسب عرض لاین. مثبت = متمایل به راست. NaN = نامعتبر */
-        val offset: Double
+        val offset: Double,
+        /** خط چپ و راست به شکل [شیب, عرض از مبدأ] (y = m x + b) یا null */
+        val leftLine: DoubleArray? = null,
+        val rightLine: DoubleArray? = null
     ) {
         val hasAny: Boolean get() = hasLeft || hasRight
     }
@@ -43,7 +45,7 @@ class LaneDetector {
     private val smooth = 0.3
 
     // ---- پارامترهایی که ممکنه لازم باشه تنظیم کنید ----
-    private val roiTopRatio = 0.58        // بالای ناحیه جستجو (نسبت به ارتفاع تصویر)
+    private val roiTopRatio = 0.67        // بالای ناحیه جستجو (بزرگ‌تر = خط‌ها پایین‌تر)
     private val roiBottomRatio = 0.95     // پایین ناحیه جستجو (کاپوت بیرون می‌مونه)
     private val roiTopHalfWidth = 0.08    // نصف عرض بالای ناحیه (نسبت به عرض تصویر)
     private val houghThreshold = 20
@@ -53,8 +55,9 @@ class LaneDetector {
     private val aiHoughMinLength = 20.0
     private val minAbsSlope = 0.35
     private val maxAbsSlope = 3.0
-    private val whiteMinLight = 170.0     // حداقل روشنایی برای خط سفید (۰ تا ۲۵۵)
-    private val paintMinRatio = 0.003     // حداقل سهم پیکسل رنگی برای استفاده از فیلتر رنگ
+    private val whiteMinLight = 170.0
+    private val paintMinRatio = 0.003
+    private val overlayStrength = 0.15    // غلظت سبز لاین (۰ تا ۱؛ کمتر = کم‌رنگ‌تر)
 
     @Synchronized
     fun reset() {
@@ -79,7 +82,6 @@ class LaneDetector {
             val rgba = newMat()
             Utils.bitmapToMat(src, rgba)
 
-            // ناحیه جستجو
             val yBottom = h * roiBottomRatio
             val yTop = h * roiTopRatio
             val cx = w / 2.0
@@ -99,12 +101,10 @@ class LaneDetector {
             var minLen = houghMinLength
 
             if (useAi && aiMask != null) {
-                // روش هوش مصنوعی: ماسک خط جاده داخل ناحیه جستجو
                 Core.bitwise_and(aiMask, mask, candidate)
                 thr = aiHoughThreshold
                 minLen = aiHoughMinLength
             } else {
-                // روش کلاسیک
                 val rgb = newMat()
                 Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
                 val hls = newMat()
@@ -168,7 +168,6 @@ class LaneDetector {
                 val len = hypot(x2 - x1, y2 - y1)
                 val sx = (x1 + x2) / 2.0
                 val xBottom = (yBottom - b) / m
-                // در تصویر محور y به سمت پایینه: خط چپ شیب منفی و خط راست شیب مثبت داره
                 if (m < 0 && sx < cx && xBottom > -w * 0.3 && xBottom < w * 0.5) {
                     lM += m * len; lB += b * len; lW += len
                 } else if (m > 0 && sx > cx && xBottom > w * 0.5 && xBottom < w * 1.3) {
@@ -191,7 +190,6 @@ class LaneDetector {
                     offset = (cx - (xl + xr) / 2.0) / laneW
                 }
 
-                // رنگ سبز نیمه‌شفاف روی لاین
                 val overlay = newMat()
                 rgba.copyTo(overlay)
                 val poly = MatOfPoint(
@@ -200,29 +198,34 @@ class LaneDetector {
                 )
                 mats.add(poly)
                 Imgproc.fillPoly(overlay, listOf(poly), Scalar(0.0, 255.0, 0.0, 255.0))
-                Core.addWeighted(overlay, 0.35, rgba, 0.65, 0.0, rgba)
+                Core.addWeighted(
+                    overlay, overlayStrength, rgba, 1.0 - overlayStrength, 0.0, rgba
+                )
             }
 
             val lineColor = Scalar(255.0, 200.0, 0.0, 255.0)
             if (hasL) {
                 Imgproc.line(
                     rgba, Point(xAt(left, yBottom), yBottom),
-                    Point(xAt(left, yTop), yTop), lineColor, 6
+                    Point(xAt(left, yTop), yTop), lineColor, 5
                 )
             }
             if (hasR) {
                 Imgproc.line(
                     rgba, Point(xAt(right, yBottom), yBottom),
-                    Point(xAt(right, yTop), yTop), lineColor, 6
+                    Point(xAt(right, yTop), yTop), lineColor, 5
                 )
             }
 
-            // مرز ناحیه‌ای که برنامه دنبال خط می‌گرده (برای تنظیم جای گوشی)
             Imgproc.polylines(rgba, listOf(roi), true, Scalar(255.0, 255.0, 0.0, 120.0), 1)
 
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(rgba, out)
-            return Result(out, hasL, hasR, offset)
+            return Result(
+                out, hasL, hasR, offset,
+                if (hasL) doubleArrayOf(left.m, left.b) else null,
+                if (hasR) doubleArrayOf(right.m, right.b) else null
+            )
         } finally {
             for (m in mats) m.release()
         }
