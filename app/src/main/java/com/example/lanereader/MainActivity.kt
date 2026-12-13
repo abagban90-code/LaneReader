@@ -56,7 +56,7 @@ class MainActivity : ComponentActivity() {
             if (res[Manifest.permission.CAMERA] == true) {
                 if (pipeline.opencvReady) startCamera()
             } else if (res.containsKey(Manifest.permission.CAMERA)) {
-                statusView.text = "اجازه دوربین داده نشد. می‌تونید دکمه Video رو امتحان کنید."
+                statusView.text = "Camera permission denied. Try the Video button."
             }
             if (res[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                 res[Manifest.permission.ACCESS_COARSE_LOCATION] == true
@@ -80,14 +80,14 @@ class MainActivity : ComponentActivity() {
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
         updateAiButton()
 
-        // ظاهر ذخیره‌شده (خط‌خوان یا جاده)
+        // saved view (lane or road)
         setRoadMode(getSharedPreferences("lane", MODE_PRIVATE).getBoolean("roadMode", false))
 
         if (!pipeline.vehicleDetector.available) {
-            distanceView.text = "تشخیص ماشین فعال نشد (مدل بارگذاری نشد)"
+            distanceView.text = "Car detection unavailable (model not loaded)"
         }
         if (!pipeline.opencvReady) {
-            statusView.text = "خطا: OpenCV بارگذاری نشد"
+            statusView.text = "Error: OpenCV failed to load"
         }
 
         val camOk = granted(Manifest.permission.CAMERA)
@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
     private fun granted(p: String): Boolean =
         ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
-    // ---------------- رابط کاربری ----------------
+    // ---------------- UI ----------------
 
     private fun buildUi() {
         val match = ViewGroup.LayoutParams.MATCH_PARENT
@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
         imageView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         root.addView(imageView, FrameLayout.LayoutParams(match, match))
 
-        // نمای جاده (مربع، وسط صفحه، بالای نوار دکمه‌ها)
+        // road view (square, centered, above the button bar)
         road = RoadView(this)
         val dm = resources.displayMetrics
         val roadSize = minOf(dm.widthPixels, dm.heightPixels) - (64 * density).toInt()
@@ -138,14 +138,14 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC000000.toInt())
             setPadding(32, 16, 32, 16)
-            text = "در حال شروع..."
+            text = "Starting..."
         }
         distanceView = TextView(this).apply {
             textSize = 18f
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC000000.toInt())
             setPadding(32, 10, 32, 10)
-            text = "ماشین جلو: —"
+            text = "Car ahead: —"
         }
         alertView = TextView(this).apply {
             textSize = 26f
@@ -190,10 +190,10 @@ class MainActivity : ComponentActivity() {
         bar.addView(makeButton("Calib Lane", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
             val o = pipeline.lastOffset
             if (o.isNaN()) {
-                Toast.makeText(this, "هنوز هر دو خط پیدا نشده", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Both lines not found yet", Toast.LENGTH_SHORT).show()
             } else {
                 pipeline.zeroOffset = o
-                Toast.makeText(this, "وسط لاین تنظیم شد", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Lane center set", Toast.LENGTH_SHORT).show()
             }
         })
         bar.addView(makeButton("Calib Dist", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
@@ -202,11 +202,11 @@ class MainActivity : ComponentActivity() {
         aiButton = makeButton("Lane: loading AI…", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { toggleAi() }
         bar.addView(aiButton)
 
-        // «Wrong»: ذخیره فریم برای یادگیری. لمس طولانی: ریست یادگیری عرض لاین
+        // "Wrong": save the frame for learning. Long press: reset lane-width learning
         val wrongButton = makeButton("Wrong", 0xFFB05555.toInt(), 0xFF4A1B1B.toInt()) { saveWrongFrame() }
         wrongButton.setOnLongClickListener {
             pipeline.resetLearning()
-            Toast.makeText(this, "یادگیری عرض لاین ریست شد", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Lane learning reset", Toast.LENGTH_SHORT).show()
             true
         }
         bar.addView(wrongButton)
@@ -220,7 +220,7 @@ class MainActivity : ComponentActivity() {
         setContentView(root)
     }
 
-    /** دکمه سه‌بعدی: گرادیان، حاشیه روشن، سایه و حالت فشرده شدن. */
+    /** 3D-style button: gradient, light edge, shadow and pressed state. */
     private fun makeButton(label: String, topColor: Int, bottomColor: Int, onClick: () -> Unit): Button {
         val d = resources.displayMetrics.density
         fun layer(t: Int, b: Int) = GradientDrawable(
@@ -268,11 +268,11 @@ class MainActivity : ComponentActivity() {
             val n = pipeline.saveFeedback()
             runOnUiThread {
                 if (n == null) {
-                    Toast.makeText(this, "ذخیره نشد (هنوز فریمی نیست یا حافظه در دسترس نیست)", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Not saved (no frame yet or storage unavailable)", Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(
                         this,
-                        "ذخیره شد ($n) در پوشه Download/LaneReader",
+                        "Saved ($n) in Download/LaneReader",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -293,24 +293,24 @@ class MainActivity : ComponentActivity() {
     private fun toggleAi() {
         val m = pipeline.aiModel
         if (m == null) {
-            Toast.makeText(this, "مدل هنوز بارگذاری نشده", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Model not loaded yet", Toast.LENGTH_SHORT).show()
             return
         }
         if (!m.available) {
-            Toast.makeText(this, "مدل هوش مصنوعی خط پیدا یا بارگذاری نشد", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "AI lane model not found or failed to load", Toast.LENGTH_LONG).show()
             return
         }
         pipeline.useAi = !pipeline.useAi
         pipeline.laneDetector.reset()
         updateAiButton()
         if (pipeline.useAi && !m.usingGpu) {
-            Toast.makeText(this, "GPU فعال نشد؛ روی CPU ممکنه کند باشه", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "GPU not active; may be slow on CPU", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun calibrateDistance() {
         if (pipeline.lastVehicle == null) {
-            Toast.makeText(this, "ماشینی جلو شناسایی نشده", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "No car detected ahead", Toast.LENGTH_SHORT).show()
             return
         }
         val labels = arrayOf("5 m", "10 m", "15 m", "20 m")
@@ -319,19 +319,19 @@ class MainActivity : ComponentActivity() {
             .setTitle("Real distance to the car ahead?")
             .setItems(labels) { _, which ->
                 if (pipeline.calibrateDistance(meters[which])) {
-                    Toast.makeText(this, "فاصله کالیبره شد", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Distance calibrated", Toast.LENGTH_SHORT).show()
                 }
             }
             .show()
     }
 
-    // ---------------- پنجره شناور ----------------
+    // ---------------- floating window ----------------
 
     private fun startOverlay() {
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(
                 this,
-                "اجازه «نمایش روی برنامه‌های دیگر» رو برای خط‌خوان روشن کنید و برگردید",
+                "Enable \"Display over other apps\" for Lane Reader, then come back",
                 Toast.LENGTH_LONG
             ).show()
             startActivity(
@@ -340,7 +340,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (!granted(Manifest.permission.CAMERA)) {
-            Toast.makeText(this, "اجازه دوربین لازمه", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Camera permission required", Toast.LENGTH_SHORT).show()
             return
         }
         videoRunning = false
@@ -348,7 +348,7 @@ class MainActivity : ComponentActivity() {
         moveTaskToBack(true)
     }
 
-    // ---------------- سرعت ----------------
+    // ---------------- speed ----------------
 
     private fun startSpeed() {
         gps?.stop()
@@ -361,7 +361,7 @@ class MainActivity : ComponentActivity() {
         speedEnabled = gps?.start() == true
     }
 
-    // ---------------- دوربین ----------------
+    // ---------------- camera ----------------
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
@@ -375,10 +375,10 @@ class MainActivity : ComponentActivity() {
                 analysis.setAnalyzer(analysisExecutor) { proxy -> handleCameraFrame(proxy) }
                 provider.unbindAll()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-                statusView.text = "دوربین روشن شد"
+                statusView.text = "Camera started"
             } catch (e: Exception) {
                 Log.e(TAG, "camera start failed", e)
-                statusView.text = "خطا در راه‌اندازی دوربین: ${e.message}"
+                statusView.text = "Camera error: ${e.message}"
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -395,7 +395,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ---------------- ویدیوی ضبط‌شده ----------------
+    // ---------------- recorded video ----------------
 
     private fun startVideo(uri: Uri) {
         videoRunning = false
@@ -423,14 +423,14 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "video failed", e)
-                runOnUiThread { statusView.text = "خطا در خوندن ویدیو: ${e.message}" }
+                runOnUiThread { statusView.text = "Video read error: ${e.message}" }
             } finally {
                 retriever.release()
             }
         }
     }
 
-    // ---------------- نمایش ----------------
+    // ---------------- display ----------------
 
     private fun show(o: LanePipeline.Output) {
         runOnUiThread {
@@ -448,11 +448,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ---------------- چرخه عمر ----------------
+    // ---------------- lifecycle ----------------
 
     override fun onResume() {
         super.onResume()
-        // برگشت به صفحه اصلی: پنجره شناور بسته می‌شه
+        // back in the main screen: close the floating window
         stopService(Intent(this, OverlayService::class.java))
         if (speedEnabled && pipeline.opencvReady) startSpeed()
     }
