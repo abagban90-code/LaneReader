@@ -144,7 +144,7 @@ class LanePipeline private constructor(context: Context) {
     @Volatile var lastVehicle: VehicleDetector.Vehicle? = null
     @Volatile var onAiReady: (() -> Unit)? = null
 
-    // برای دکمه «اشتباه بود»
+    // برای دکمه «Wrong»
     @Volatile private var lastRaw: Bitmap? = null
     @Volatile private var lastInfo: String = ""
     private var frameCount = 0
@@ -295,7 +295,7 @@ class LanePipeline private constructor(context: Context) {
 
         drawVehicle(lane.bitmap, vehicle, state)
 
-        // برای دکمه «اشتباه بود»
+        // برای دکمه «Wrong»
         lastRaw = bmp
         lastInfo = "left=${lane.hasLeft} right=${lane.hasRight} offset=${lane.offset} " +
             "estimated=${lane.estimated} ai=$aiUsed speedMps=$speedMps " +
@@ -309,53 +309,53 @@ class LanePipeline private constructor(context: Context) {
 
         // ---- وضعیت لاین ----
         lastOffset = lane.offset
-        val tag = (if (aiUsed) " · AI" else "") + (if (lane.estimated) " (تخمینی)" else "")
+        val tag = (if (aiUsed) " · AI" else "") + (if (lane.estimated) " (estimated)" else "")
         val statusText: String
         val statusColor: Int
         when {
             !lane.hasAny -> {
-                statusText = "خطی پیدا نشد$tag"
+                statusText = "No lines found$tag"
                 statusColor = 0xCC000000.toInt()
             }
             lane.offset.isNaN() -> {
-                statusText = "فقط یک خط پیدا شد$tag"
+                statusText = "Only one line found$tag"
                 statusColor = 0xCC000000.toInt()
             }
             else -> {
                 val o = lane.offset - zeroOffset
                 if (abs(o) > warnThreshold) {
-                    statusText = "⚠ خروج از لاین به " + (if (o > 0) "راست" else "چپ") + tag
+                    statusText = "⚠ Leaving lane to the " + (if (o > 0) "RIGHT" else "LEFT") + tag
                     statusColor = 0xCCCC0000.toInt()
                     beeper.lane()
                 } else {
-                    statusText = "✓ داخل لاین$tag"
+                    statusText = "✓ In lane$tag"
                     statusColor = 0xCC006600.toInt()
                 }
             }
         }
 
         // ---- ماشین جلو و هشدار برخورد ----
-        var distanceText = "ماشین جلو: —"
+        var distanceText = "Car ahead: —"
         var alertText: String? = null
         var alertColor = 0xEECC0000.toInt()
         if (!vehicleDetector.available) {
-            distanceText = "تشخیص ماشین فعال نشد (مدل بارگذاری نشد)"
+            distanceText = "Car detection unavailable (model not loaded)"
         } else {
             val d = state.distanceM
             if (d != null) {
                 val ttc = state.ttcS
                 val ttcText = if (ttc != null) {
-                    " | برخورد تا " + String.format(Locale.US, "%.1f", ttc) + " ثانیه"
+                    " | collision in " + String.format(Locale.US, "%.1f", ttc) + " s"
                 } else ""
-                distanceText = "ماشین جلو: " + String.format(Locale.US, "%.0f", d) + " متر" + ttcText
+                distanceText = "Car ahead: " + String.format(Locale.US, "%.0f", d) + " m" + ttcText
                 when (state.level) {
                     CollisionWarner.Level.DANGER -> {
-                        alertText = "⚠ خطر برخورد! ترمز کنید"
+                        alertText = "⚠ COLLISION RISK! BRAKE"
                         alertColor = 0xEECC0000.toInt()
                         beeper.collision(true)
                     }
                     CollisionWarner.Level.CAUTION -> {
-                        alertText = "⚠ فاصله کم"
+                        alertText = "⚠ Too close"
                         alertColor = 0xEEE08A00.toInt()
                         beeper.collision(false)
                     }
