@@ -26,15 +26,13 @@ jobs:
           ls -l app/src/main/assets
           test "$(stat -c%s app/src/main/assets/efficientdet_lite0.tflite)" -gt 1000000
 
+      - name: Download YOLOX model (optional)
+        run: |
+          curl -L --fail -o app/src/main/assets/yolox.onnx https://huggingface.co/Heliosoph/yolox-onnx/resolve/main/yolox_tiny.onnx || rm -f app/src/main/assets/yolox.onnx
+          if [ -f app/src/main/assets/yolox.onnx ] && [ "$(stat -c%s app/src/main/assets/yolox.onnx)" -lt 1000000 ]; then rm -f app/src/main/assets/yolox.onnx; fi
+          ls -l app/src/main/assets
+
       - name: Download lane detection model (optional)
         run: |
           curl -L --fail -o app/src/main/assets/twinlite.tflite https://huggingface.co/litert-community/TwinLiteNet-LiteRT/resolve/main/twinlite.tflite || rm -f app/src/main/assets/twinlite.tflite
           ls -l app/src/main/assets
-
-      - name: Build debug APK
-        run: gradle assembleDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LaneReader-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
