@@ -85,6 +85,8 @@ class MainActivity : ComponentActivity() {
 
         if (!pipeline.vehicleDetector.available) {
             distanceView.text = "Car detection unavailable (model not loaded)"
+        } else {
+            distanceView.text = "Car ahead: —  [" + pipeline.vehicleDetector.backend + "]"
         }
         if (!pipeline.opencvReady) {
             statusView.text = "Error: OpenCV failed to load"
@@ -437,7 +439,7 @@ class MainActivity : ComponentActivity() {
             imageView.setImageBitmap(o.bitmap)
             statusView.text = o.statusText
             statusView.setBackgroundColor(o.statusColor)
-            distanceView.text = o.distanceText
+            distanceView.text = o.distanceText + "  [" + pipeline.vehicleDetector.backend + "]"
             if (o.alertText == null) {
                 alertView.visibility = View.GONE
             } else {
