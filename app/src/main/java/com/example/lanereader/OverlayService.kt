@@ -8,13 +8,16 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -50,6 +53,7 @@ class OverlayService : LifecycleService() {
     private lateinit var speedo: SpeedometerView
 
     private var gps: GpsSpeed? = null
+    private var analysisUse: ImageAnalysis? = null
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("overlay", MODE_PRIVATE) }
@@ -61,6 +65,24 @@ class OverlayService : LifecycleService() {
 
     private val controls = ArrayList<View>()
     private val hideRunnable = Runnable { setControlsVisible(false) }
+
+    // چرخش گوشی: جهت تصویر دوربین باید با جهت واقعی صفحه بخونه
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            analysisUse?.targetRotation = currentRotation()
+        }
+    }
+
+    private fun currentRotation(): Int {
+        return try {
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            dm.getDisplay(Display.DEFAULT_DISPLAY).rotation
+        } catch (e: Exception) {
+            Surface.ROTATION_0
+        }
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -81,6 +103,12 @@ class OverlayService : LifecycleService() {
         buildWindow()
         startCamera()
         startGps()
+        try {
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            dm.registerDisplayListener(displayListener, main)
+        } catch (e: Exception) {
+            Log.e(TAG, "display listener failed", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -389,7 +417,9 @@ class OverlayService : LifecycleService() {
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setTargetRotation(currentRotation())
                     .build()
+                analysisUse = analysis
                 analysis.setAnalyzer(executor) { proxy -> handleFrame(proxy) }
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                 statusView.text = "Camera started"
@@ -417,7 +447,7 @@ class OverlayService : LifecycleService() {
         imageView.setImageBitmap(o.bitmap)
         statusView.text = o.statusText
         statusView.setBackgroundColor(o.statusColor)
-        distanceView.text = o.distanceText
+        distanceView.text = o.distanceText + "  [" + pipeline.vehicleDetector.backend + "]"
         if (o.alertText == null) {
             alertView.visibility = View.GONE
         } else {
@@ -442,6 +472,11 @@ class OverlayService : LifecycleService() {
 
     override fun onDestroy() {
         main.removeCallbacks(hideRunnable)
+        try {
+            val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            dm.unregisterDisplayListener(displayListener)
+        } catch (_: Exception) {
+        }
         gps?.stop()
         root?.let {
             try {
