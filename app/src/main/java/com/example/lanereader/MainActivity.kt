@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,7 +41,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var distanceView: TextView
     private lateinit var alertView: TextView
     private lateinit var speedo: SpeedometerView
+    private lateinit var road: RoadView
     private lateinit var aiButton: Button
+    private var roadMode = false
 
     private var gps: GpsSpeed? = null
     private var speedEnabled = false
@@ -52,7 +56,7 @@ class MainActivity : ComponentActivity() {
             if (res[Manifest.permission.CAMERA] == true) {
                 if (pipeline.opencvReady) startCamera()
             } else if (res.containsKey(Manifest.permission.CAMERA)) {
-                statusView.text = "اجازه دوربین داده نشد. می‌تونید دکمه «ویدیو» رو امتحان کنید."
+                statusView.text = "اجازه دوربین داده نشد. می‌تونید دکمه Video رو امتحان کنید."
             }
             if (res[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                 res[Manifest.permission.ACCESS_COARSE_LOCATION] == true
@@ -75,6 +79,9 @@ class MainActivity : ComponentActivity() {
         pipeline = LanePipeline.get(this)
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
         updateAiButton()
+
+        // ظاهر ذخیره‌شده (خط‌خوان یا جاده)
+        setRoadMode(getSharedPreferences("lane", MODE_PRIVATE).getBoolean("roadMode", false))
 
         if (!pipeline.vehicleDetector.available) {
             distanceView.text = "تشخیص ماشین فعال نشد (مدل بارگذاری نشد)"
@@ -117,6 +124,15 @@ class MainActivity : ComponentActivity() {
         imageView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         root.addView(imageView, FrameLayout.LayoutParams(match, match))
 
+        // نمای جاده (مربع، وسط صفحه، بالای نوار دکمه‌ها)
+        road = RoadView(this)
+        val dm = resources.displayMetrics
+        val roadSize = minOf(dm.widthPixels, dm.heightPixels) - (64 * density).toInt()
+        root.addView(
+            road,
+            FrameLayout.LayoutParams(roadSize, roadSize, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        )
+
         statusView = TextView(this).apply {
             textSize = 22f
             setTextColor(Color.WHITE)
@@ -157,14 +173,21 @@ class MainActivity : ComponentActivity() {
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(0x99000000.toInt())
+            setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xCC2A2F3A.toInt(), 0xEE0B0D12.toInt())
+            )
+            elevation = 10 * density
         }
-        bar.addView(makeButton("دوربین") {
+        bar.addView(makeButton("Camera", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
             videoRunning = false
             pipeline.resetTracking()
         })
-        bar.addView(makeButton("ویدیو") { pickVideo.launch("video/*") })
-        bar.addView(makeButton("کالیبره لاین") {
+        bar.addView(makeButton("Video", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
+            pickVideo.launch("video/*")
+        })
+        bar.addView(makeButton("Calib Lane", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
             val o = pipeline.lastOffset
             if (o.isNaN()) {
                 Toast.makeText(this, "هنوز هر دو خط پیدا نشده", Toast.LENGTH_SHORT).show()
@@ -173,12 +196,14 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "وسط لاین تنظیم شد", Toast.LENGTH_SHORT).show()
             }
         })
-        bar.addView(makeButton("کالیبره فاصله") { calibrateDistance() })
-        aiButton = makeButton("خط: بارگذاری AI…") { toggleAi() }
+        bar.addView(makeButton("Calib Dist", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+            calibrateDistance()
+        })
+        aiButton = makeButton("Lane: loading AI…", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { toggleAi() }
         bar.addView(aiButton)
 
-        // «اشتباه بود»: ذخیره فریم برای یادگیری. لمس طولانی: ریست یادگیری عرض لاین
-        val wrongButton = makeButton("اشتباه بود") { saveWrongFrame() }
+        // «Wrong»: ذخیره فریم برای یادگیری. لمس طولانی: ریست یادگیری عرض لاین
+        val wrongButton = makeButton("Wrong", 0xFFB05555.toInt(), 0xFF4A1B1B.toInt()) { saveWrongFrame() }
         wrongButton.setOnLongClickListener {
             pipeline.resetLearning()
             Toast.makeText(this, "یادگیری عرض لاین ریست شد", Toast.LENGTH_SHORT).show()
@@ -186,18 +211,57 @@ class MainActivity : ComponentActivity() {
         }
         bar.addView(wrongButton)
 
-        bar.addView(makeButton("شناور") { startOverlay() })
+        bar.addView(makeButton("View", 0xFFC98A3A.toInt(), 0xFF5A3A12.toInt()) {
+            setRoadMode(!roadMode)
+        })
+        bar.addView(makeButton("Float", 0xFF7A5BA8.toInt(), 0xFF2E1F4A.toInt()) { startOverlay() })
 
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
         setContentView(root)
     }
 
-    private fun makeButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            setOnClickListener { onClick() }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    /** دکمه سه‌بعدی: گرادیان، حاشیه روشن، سایه و حالت فشرده شدن. */
+    private fun makeButton(label: String, topColor: Int, bottomColor: Int, onClick: () -> Unit): Button {
+        val d = resources.displayMetrics.density
+        fun layer(t: Int, b: Int) = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(t, b)
+        ).apply {
+            cornerRadius = 12 * d
+            setStroke(maxOf(1, d.toInt()), 0x66FFFFFF)
         }
+        val normal = layer(topColor, bottomColor)
+        val pressed = layer(bottomColor, topColor)
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+        return Button(this).apply {
+            text = label
+            background = states
+            stateListAnimator = null
+            elevation = 6 * d
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setShadowLayer(2f, 0f, 2f, 0xFF000000.toInt())
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply {
+                setMargins((3 * d).toInt(), 0, (3 * d).toInt(), 0)
+            }
+        }
+    }
+
+    private fun setRoadMode(on: Boolean) {
+        roadMode = on
+        getSharedPreferences("lane", MODE_PRIVATE).edit().putBoolean("roadMode", on).apply()
+        road.visibility = if (on) View.VISIBLE else View.GONE
+        imageView.visibility = if (on) View.GONE else View.VISIBLE
+        statusView.visibility = if (on) View.GONE else View.VISIBLE
+        speedo.visibility = if (on) View.GONE else View.VISIBLE
+    }
 
     private fun saveWrongFrame() {
         thread(name = "save-feedback") {
@@ -219,10 +283,10 @@ class MainActivity : ComponentActivity() {
     private fun updateAiButton() {
         val m = pipeline.aiModel
         aiButton.text = when {
-            m == null -> "خط: بارگذاری AI…"
-            !m.available -> "خط: کلاسیک"
-            pipeline.useAi -> "خط: AI " + (if (m.usingGpu) "(GPU)" else "(CPU)")
-            else -> "خط: کلاسیک"
+            m == null -> "Lane: loading AI…"
+            !m.available -> "Lane: Classic"
+            pipeline.useAi -> "Lane: AI " + (if (m.usingGpu) "(GPU)" else "(CPU)")
+            else -> "Lane: Classic"
         }
     }
 
@@ -249,10 +313,10 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "ماشینی جلو شناسایی نشده", Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = arrayOf("۵ متر", "۱۰ متر", "۱۵ متر", "۲۰ متر")
+        val labels = arrayOf("5 m", "10 m", "15 m", "20 m")
         val meters = doubleArrayOf(5.0, 10.0, 15.0, 20.0)
         android.app.AlertDialog.Builder(this)
-            .setTitle("فاصله واقعی ماشین جلویی چقدره؟")
+            .setTitle("Real distance to the car ahead?")
             .setItems(labels) { _, which ->
                 if (pipeline.calibrateDistance(meters[which])) {
                     Toast.makeText(this, "فاصله کالیبره شد", Toast.LENGTH_SHORT).show()
@@ -290,7 +354,9 @@ class MainActivity : ComponentActivity() {
         gps?.stop()
         gps = GpsSpeed(this) { mps ->
             pipeline.speedMps = mps
-            speedo.setSpeed((mps * 3.6).toFloat())
+            val k = (mps * 3.6).toFloat()
+            speedo.setSpeed(k)
+            road.setSpeed(k)
         }
         speedEnabled = gps?.start() == true
     }
