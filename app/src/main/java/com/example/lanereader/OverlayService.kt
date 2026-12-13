@@ -18,11 +18,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -33,8 +31,10 @@ import androidx.lifecycle.LifecycleService
 import java.util.concurrent.Executors
 
 /**
- * پنجره شناور خط‌خوان روی بقیه برنامه‌ها.
- * جابه‌جایی: کشیدن روی تصویر. تغییر اندازه: گوشه پایین‌راست. شفافیت: نوار پایین.
+ * Floating window over other apps.
+ * Touch the window: buttons appear for 3 seconds.
+ *   ◐ opacity   ⇄ switch Lane view / Road view   ↩ back to app   ✕ close   ⤡ resize
+ * Drag the window to move it.
  */
 class OverlayService : LifecycleService() {
 
@@ -43,6 +43,7 @@ class OverlayService : LifecycleService() {
     private lateinit var params: WindowManager.LayoutParams
     private var root: FrameLayout? = null
     private lateinit var imageView: ImageView
+    private lateinit var road: RoadView
     private lateinit var statusView: TextView
     private lateinit var distanceView: TextView
     private lateinit var alertView: TextView
@@ -52,7 +53,14 @@ class OverlayService : LifecycleService() {
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("overlay", MODE_PRIVATE) }
-    private var opacity = 0.6f
+    private val lanePrefs by lazy { getSharedPreferences("lane", MODE_PRIVATE) }
+
+    private val alphaLevels = floatArrayOf(1f, 0.75f, 0.5f, 0.3f)
+    private var alphaIndex = 1
+    private var roadMode = false
+
+    private val controls = ArrayList<View>()
+    private val hideRunnable = Runnable { setControlsVisible(false) }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -84,11 +92,11 @@ class OverlayService : LifecycleService() {
         return try {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "خط‌خوان", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL, "Lane Reader", NotificationManager.IMPORTANCE_LOW)
             )
             val n = Notification.Builder(this, CHANNEL)
-                .setContentTitle("خط‌خوان در حال اجراست")
-                .setContentText("برای برگشت، برنامه را باز کنید")
+                .setContentTitle("Lane Reader is running")
+                .setContentText("Open the app to go back")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
                 .build()
@@ -110,16 +118,65 @@ class OverlayService : LifecycleService() {
         }
     }
 
-    // ---------------- پنجره ----------------
+    // ---------------- window ----------------
 
-    private fun buildWindow() {
+    private fun laneSize(): Pair<Int, Int> {
         val dm = resources.displayMetrics
         val w = prefs.getInt("w", maxOf(dp(260), (dm.widthPixels * 0.5).toInt()))
         val h = prefs.getInt("h", (w * 0.62).toInt())
-        opacity = prefs.getFloat("opacity", 0.6f)
+        return Pair(w, h)
+    }
+
+    private fun roadSize(): Int {
+        val dm = resources.displayMetrics
+        return prefs.getInt("rs", dp(220)).coerceIn(dp(100), minOf(dm.widthPixels, dm.heightPixels))
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        for (c in controls) c.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private fun showControls() {
+        setControlsVisible(true)
+        main.removeCallbacks(hideRunnable)
+        main.postDelayed(hideRunnable, 3000)
+    }
+
+    private fun applyMode() {
+        road.visibility = if (roadMode) View.VISIBLE else View.GONE
+        imageView.visibility = if (roadMode) View.GONE else View.VISIBLE
+        statusView.visibility = if (roadMode) View.GONE else View.VISIBLE
+        speedo.visibility = if (roadMode) View.GONE else View.VISIBLE
+    }
+
+    private fun switchMode() {
+        saveGeometry()
+        roadMode = !roadMode
+        lanePrefs.edit().putBoolean("roadMode", roadMode).apply()
+        if (roadMode) {
+            val s = roadSize()
+            params.width = s
+            params.height = s
+        } else {
+            val (w, h) = laneSize()
+            params.width = w
+            params.height = h
+        }
+        applyMode()
+        updateWindow()
+    }
+
+    private fun buildWindow() {
+        val dm = resources.displayMetrics
+        roadMode = lanePrefs.getBoolean("roadMode", false)
+        alphaIndex = prefs.getInt("alphaIdx", 1).coerceIn(0, alphaLevels.size - 1)
+
+        val (lw, lh) = laneSize()
+        val startW = if (roadMode) roadSize() else lw
+        val startH = if (roadMode) roadSize() else lh
 
         params = WindowManager.LayoutParams(
-            w, h,
+            startW, startH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
@@ -135,23 +192,27 @@ class OverlayService : LifecycleService() {
 
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            alpha = opacity
+            alpha = alphaLevels[alphaIndex]
         }
         r.addView(imageView, FrameLayout.LayoutParams(match, match))
+
+        road = RoadView(this)
+        road.alpha = alphaLevels[alphaIndex]
+        r.addView(road, FrameLayout.LayoutParams(match, match))
 
         statusView = TextView(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC000000.toInt())
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            text = "در حال شروع..."
+            text = "Starting..."
         }
         distanceView = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC000000.toInt())
             setPadding(dp(8), dp(3), dp(8), dp(3))
-            text = "ماشین جلو: —"
+            text = "Car ahead: —"
         }
         alertView = TextView(this).apply {
             textSize = 15f
@@ -172,120 +233,127 @@ class OverlayService : LifecycleService() {
         r.addView(
             speedo,
             FrameLayout.LayoutParams(dp(100), dp(100), Gravity.BOTTOM or Gravity.START).apply {
-                setMargins(dp(4), 0, 0, dp(40))
+                setMargins(dp(4), 0, 0, dp(4))
             }
         )
 
-        // نوار پایین: شفافیت + برگشت + بستن
-        val bar = LinearLayout(this).apply {
+        // ---- control buttons (hidden until touch) ----
+        val cluster = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(dp(6), 0, dp(6), 0)
+            visibility = View.GONE
         }
-        bar.addView(TextView(this).apply {
-            text = "شفافیت"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-        })
-        val seek = SeekBar(this).apply {
-            max = 85
-            progress = (opacity * 100).toInt() - 15
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    opacity = (p + 15) / 100f
-                    imageView.alpha = opacity
+        fun addButton(text: String, onClick: () -> Unit) {
+            val t = TextView(this).apply {
+                this.text = text
+                textSize = 18f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xBB000000.toInt())
+                setOnClickListener {
+                    onClick()
+                    showControls()
                 }
-
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {
-                    prefs.edit().putFloat("opacity", opacity).apply()
+            }
+            cluster.addView(
+                t,
+                LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
                 }
-            })
+            )
         }
-        bar.addView(seek, LinearLayout.LayoutParams(0, wrap, 1f))
-        bar.addView(smallButton("↩") {
+        addButton("◐") {
+            alphaIndex = (alphaIndex + 1) % alphaLevels.size
+            imageView.alpha = alphaLevels[alphaIndex]
+            road.alpha = alphaLevels[alphaIndex]
+            prefs.edit().putInt("alphaIdx", alphaIndex).apply()
+        }
+        addButton("⇄") { switchMode() }
+        addButton("↩") {
             val i = Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
             startActivity(i)
-        })
-        bar.addView(smallButton("✕") { stopSelf() })
-        r.addView(
-            bar,
-            FrameLayout.LayoutParams(match, dp(36), Gravity.BOTTOM).apply {
-                marginEnd = dp(40)
-            }
-        )
+        }
+        addButton("✕") { stopSelf() }
+        r.addView(cluster, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END))
+        controls.add(cluster)
 
-        // دستگیره تغییر اندازه (پایین راست)
         val handle = TextView(this).apply {
             text = "⤡"
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setBackgroundColor(0xBB000000.toInt())
+            visibility = View.GONE
         }
-        r.addView(handle, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.END))
+        r.addView(handle, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END))
+        controls.add(handle)
 
-        // کشیدن پنجره
+        // ---- drag the window ----
         var startRawX = 0f
         var startRawY = 0f
         var startX = 0
         var startY = 0
-        imageView.setOnTouchListener { _, e ->
+        val dragListener = View.OnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startRawX = e.rawX; startRawY = e.rawY
                     startX = params.x; startY = params.y
+                    showControls()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     params.x = startX + (e.rawX - startRawX).toInt()
                     params.y = startY + (e.rawY - startRawY).toInt()
                     updateWindow()
                 }
-                MotionEvent.ACTION_UP -> saveGeometry()
+                MotionEvent.ACTION_UP -> {
+                    saveGeometry()
+                    showControls()
+                }
             }
             true
         }
+        imageView.setOnTouchListener(dragListener)
+        road.setOnTouchListener(dragListener)
 
-        // تغییر اندازه
-        var startW = 0
-        var startH = 0
+        // ---- resize ----
+        var sw = 0
+        var sh = 0
         var hx = 0f
         var hy = 0f
         handle.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     hx = e.rawX; hy = e.rawY
-                    startW = params.width; startH = params.height
+                    sw = params.width; sh = params.height
+                    showControls()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.width = (startW + (e.rawX - hx)).toInt()
-                        .coerceIn(dp(200), dm.widthPixels)
-                    params.height = (startH + (e.rawY - hy)).toInt()
-                        .coerceIn(dp(140), dm.heightPixels)
+                    if (roadMode) {
+                        val d = maxOf(e.rawX - hx, e.rawY - hy).toInt()
+                        val s = (sw + d).coerceIn(dp(100), minOf(dm.widthPixels, dm.heightPixels))
+                        params.width = s
+                        params.height = s
+                    } else {
+                        params.width = (sw + (e.rawX - hx)).toInt()
+                            .coerceIn(dp(200), dm.widthPixels)
+                        params.height = (sh + (e.rawY - hy)).toInt()
+                            .coerceIn(dp(140), dm.heightPixels)
+                    }
                     updateWindow()
                 }
-                MotionEvent.ACTION_UP -> saveGeometry()
+                MotionEvent.ACTION_UP -> {
+                    saveGeometry()
+                    showControls()
+                }
             }
             true
         }
 
         root = r
+        applyMode()
         wm.addView(r, params)
         updateWindow()
     }
-
-    private fun smallButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            textSize = 14f
-            minHeight = 0
-            minimumHeight = 0
-            minWidth = 0
-            minimumWidth = dp(44)
-            setOnClickListener { onClick() }
-        }
 
     private fun updateWindow() {
         val r = root ?: return
@@ -302,13 +370,16 @@ class OverlayService : LifecycleService() {
     }
 
     private fun saveGeometry() {
-        prefs.edit()
-            .putInt("x", params.x).putInt("y", params.y)
-            .putInt("w", params.width).putInt("h", params.height)
-            .apply()
+        val e = prefs.edit().putInt("x", params.x).putInt("y", params.y)
+        if (roadMode) {
+            e.putInt("rs", params.width)
+        } else {
+            e.putInt("w", params.width).putInt("h", params.height)
+        }
+        e.apply()
     }
 
-    // ---------------- دوربین و سرعت ----------------
+    // ---------------- camera and speed ----------------
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
@@ -321,10 +392,10 @@ class OverlayService : LifecycleService() {
                     .build()
                 analysis.setAnalyzer(executor) { proxy -> handleFrame(proxy) }
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-                statusView.text = "دوربین روشن شد"
+                statusView.text = "Camera started"
             } catch (e: Exception) {
                 Log.e(TAG, "camera start failed", e)
-                statusView.text = "خطا در دوربین: ${e.message}"
+                statusView.text = "Camera error: ${e.message}"
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -362,16 +433,15 @@ class OverlayService : LifecycleService() {
         ) return
         gps = GpsSpeed(this) { mps ->
             pipeline.speedMps = mps
-            speedo.setSpeed((mps * 3.6).toFloat())
+            val k = (mps * 3.6).toFloat()
+            speedo.setSpeed(k)
+            road.setSpeed(k)
         }
         gps?.start()
     }
 
     override fun onDestroy() {
-        try {
-            prefs.edit().putFloat("opacity", opacity).apply()
-        } catch (_: Exception) {
-        }
+        main.removeCallbacks(hideRunnable)
         gps?.stop()
         root?.let {
             try {
