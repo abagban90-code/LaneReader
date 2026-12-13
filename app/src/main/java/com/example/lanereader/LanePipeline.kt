@@ -1,6 +1,7 @@
 package com.example.lanereader
 
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -12,12 +13,16 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import org.opencv.android.OpenCVLoader
 import org.opencv.core.Mat
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -139,12 +144,22 @@ class LanePipeline private constructor(context: Context) {
     @Volatile var lastVehicle: VehicleDetector.Vehicle? = null
     @Volatile var onAiReady: (() -> Unit)? = null
 
+    // برای دکمه «اشتباه بود»
+    @Volatile private var lastRaw: Bitmap? = null
+    @Volatile private var lastInfo: String = ""
+    private var frameCount = 0
+
     private val warnThreshold = 0.25
 
     init {
-        val saved = appContext.getSharedPreferences("lane", Context.MODE_PRIVATE)
-            .getFloat("focalRatio", 0f)
+        val prefs = appContext.getSharedPreferences("lane", Context.MODE_PRIVATE)
+        val saved = prefs.getFloat("focalRatio", 0f)
         if (saved > 0f) vehicleDetector.focalRatio = saved.toDouble()
+
+        // بازیابی یادگیری عرض لاین
+        val lw = prefs.getFloat("learnedW", 0f)
+        val ln = prefs.getInt("learnedN", 0)
+        if (lw > 0f && ln > 0) laneDetector.restoreLearning(lw.toDouble(), ln)
 
         thread(name = "ai-lane-init") {
             try {
@@ -170,6 +185,66 @@ class LanePipeline private constructor(context: Context) {
         laneDetector.reset()
         warner.reset()
     }
+
+    // ---------------- یادگیری ----------------
+
+    fun saveLearning() {
+        val w = laneDetector.learnedWidthRatio
+        val e = appContext.getSharedPreferences("lane", Context.MODE_PRIVATE).edit()
+        if (w.isNaN()) {
+            e.remove("learnedW").remove("learnedN")
+        } else {
+            e.putFloat("learnedW", w.toFloat()).putInt("learnedN", laneDetector.learnedSamples)
+        }
+        e.apply()
+    }
+
+    fun resetLearning() {
+        laneDetector.restoreLearning(Double.NaN, 0)
+        saveLearning()
+    }
+
+    private fun writeFile(name: String, mime: String, bytes: ByteArray): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LaneReader")
+                }
+                val uri = appContext.contentResolver
+                    .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return false
+                appContext.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: return false
+                true
+            } else {
+                val dir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "feedback")
+                dir.mkdirs()
+                File(dir, name).writeBytes(bytes)
+                true
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "write failed", e)
+            false
+        }
+    }
+
+    /** فریم آخر و اطلاعات تشخیصش رو ذخیره می‌کنه. تعداد کل ذخیره‌شده‌ها، یا null اگه نشد. */
+    fun saveFeedback(): Int? {
+        val bmp = lastRaw ?: return null
+        val stamp = System.currentTimeMillis()
+        val bos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 92, bos)
+        val okImg = writeFile("frame_$stamp.jpg", "image/jpeg", bos.toByteArray())
+        if (!okImg) return null
+        writeFile("frame_$stamp.txt", "text/plain", lastInfo.toByteArray(Charsets.UTF_8))
+        val prefs = appContext.getSharedPreferences("lane", Context.MODE_PRIVATE)
+        val n = prefs.getInt("feedbackCount", 0) + 1
+        prefs.edit().putInt("feedbackCount", n).apply()
+        return n
+    }
+
+    // ---------------- پردازش ----------------
 
     /** آیا ماشین داخل لاین خودمونه؟ اگه لاین پیدا نشده، همه ماشین‌ها قبول می‌شن. */
     private fun inMyLane(v: VehicleDetector.Vehicle, lane: LaneDetector.Result): Boolean {
@@ -220,9 +295,21 @@ class LanePipeline private constructor(context: Context) {
 
         drawVehicle(lane.bitmap, vehicle, state)
 
+        // برای دکمه «اشتباه بود»
+        lastRaw = bmp
+        lastInfo = "left=${lane.hasLeft} right=${lane.hasRight} offset=${lane.offset} " +
+            "estimated=${lane.estimated} ai=$aiUsed speedMps=$speedMps " +
+            "leftLine=${lane.leftLine?.toList()} rightLine=${lane.rightLine?.toList()} " +
+            "learnedWidthRatio=${laneDetector.learnedWidthRatio} " +
+            "learnedSamples=${laneDetector.learnedSamples} zeroOffset=$zeroOffset " +
+            "vehicleDistance=${vehicle?.distanceM}"
+
+        frameCount++
+        if (frameCount % 100 == 0) saveLearning()
+
         // ---- وضعیت لاین ----
         lastOffset = lane.offset
-        val tag = if (aiUsed) " · AI" else ""
+        val tag = (if (aiUsed) " · AI" else "") + (if (lane.estimated) " (تخمینی)" else "")
         val statusText: String
         val statusColor: Int
         when {
