@@ -176,6 +176,16 @@ class MainActivity : ComponentActivity() {
         bar.addView(makeButton("کالیبره فاصله") { calibrateDistance() })
         aiButton = makeButton("خط: بارگذاری AI…") { toggleAi() }
         bar.addView(aiButton)
+
+        // «اشتباه بود»: ذخیره فریم برای یادگیری. لمس طولانی: ریست یادگیری عرض لاین
+        val wrongButton = makeButton("اشتباه بود") { saveWrongFrame() }
+        wrongButton.setOnLongClickListener {
+            pipeline.resetLearning()
+            Toast.makeText(this, "یادگیری عرض لاین ریست شد", Toast.LENGTH_SHORT).show()
+            true
+        }
+        bar.addView(wrongButton)
+
         bar.addView(makeButton("شناور") { startOverlay() })
 
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
@@ -188,6 +198,23 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+    private fun saveWrongFrame() {
+        thread(name = "save-feedback") {
+            val n = pipeline.saveFeedback()
+            runOnUiThread {
+                if (n == null) {
+                    Toast.makeText(this, "ذخیره نشد (هنوز فریمی نیست یا حافظه در دسترس نیست)", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "ذخیره شد ($n) در پوشه Download/LaneReader",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     private fun updateAiButton() {
         val m = pipeline.aiModel
@@ -366,6 +393,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         gps?.stop()
+        pipeline.saveLearning()
         super.onPause()
     }
 
