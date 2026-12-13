@@ -17,6 +17,7 @@ import kotlin.math.hypot
  * تشخیص خط لاین. دو روش:
  * ۱) کلاسیک: رنگ سفید/زرد + لبه‌یاب تطبیقی (Canny)
  * ۲) هوش مصنوعی: ماسک خط جاده از مدل TwinLiteNet (اگه aiMask داده بشه)
+ * یادگیری: عرض معمول لاین از رانندگی یاد گرفته می‌شه و وقتی فقط یک خط پیدا بشه، موقعیت تخمین زده می‌شه.
  */
 class LaneDetector {
 
@@ -28,7 +29,9 @@ class LaneDetector {
         val offset: Double,
         /** خط چپ و راست به شکل [شیب, عرض از مبدأ] (y = m x + b) یا null */
         val leftLine: DoubleArray? = null,
-        val rightLine: DoubleArray? = null
+        val rightLine: DoubleArray? = null,
+        /** true یعنی offset از روی فقط یک خط و عرض یادگرفته‌شده تخمین زده شده */
+        val estimated: Boolean = false
     ) {
         val hasAny: Boolean get() = hasLeft || hasRight
     }
@@ -44,10 +47,19 @@ class LaneDetector {
     private val right = Track()
     private val smooth = 0.3
 
+    /** عرض یادگرفته‌شده لاین نسبت به عرض تصویر (در ردیف پایین). NaN = هنوز یاد نگرفته */
+    @Volatile var learnedWidthRatio = Double.NaN
+    @Volatile var learnedSamples = 0
+
+    fun restoreLearning(ratio: Double, samples: Int) {
+        learnedWidthRatio = ratio
+        learnedSamples = samples
+    }
+
     // ---- پارامترهایی که ممکنه لازم باشه تنظیم کنید ----
-    private val roiTopRatio = 0.67        // بالای ناحیه جستجو (بزرگ‌تر = خط‌ها پایین‌تر)
-    private val roiBottomRatio = 0.95     // پایین ناحیه جستجو (کاپوت بیرون می‌مونه)
-    private val roiTopHalfWidth = 0.08    // نصف عرض بالای ناحیه (نسبت به عرض تصویر)
+    private val roiTopRatio = 0.67
+    private val roiBottomRatio = 0.95
+    private val roiTopHalfWidth = 0.08
     private val houghThreshold = 20
     private val houghMinLength = 25.0
     private val houghMaxGap = 25.0
@@ -57,12 +69,31 @@ class LaneDetector {
     private val maxAbsSlope = 3.0
     private val whiteMinLight = 170.0
     private val paintMinRatio = 0.003
-    private val overlayStrength = 0.15    // غلظت سبز لاین (۰ تا ۱؛ کمتر = کم‌رنگ‌تر)
+    private val overlayStrength = 0.15
+    private val minLearnSamples = 30      // بعد از این تعداد نمونه، تخمین با یک خط فعال می‌شه
 
     @Synchronized
     fun reset() {
         left.m = Double.NaN; left.miss = 0
         right.m = Double.NaN; right.miss = 0
+    }
+
+    private fun learn(ratio: Double) {
+        if (ratio < 0.2 || ratio > 0.95) return
+        val cur = learnedWidthRatio
+        if (cur.isNaN()) {
+            learnedWidthRatio = ratio
+            learnedSamples = 1
+            return
+        }
+        if (learnedSamples < minLearnSamples) {
+            learnedWidthRatio = cur + (ratio - cur) * 0.1
+            learnedSamples++
+            return
+        }
+        if (abs(ratio - cur) / cur > 0.35) return   // نمونه عجیب، نادیده گرفته می‌شه
+        learnedWidthRatio = cur + (ratio - cur) * 0.02
+        learnedSamples++
     }
 
     @Synchronized
@@ -182,12 +213,14 @@ class LaneDetector {
             val hasR = right.valid()
 
             var offset = Double.NaN
+            var estimated = false
             if (hasL && hasR) {
                 val xl = xAt(left, yBottom)
                 val xr = xAt(right, yBottom)
                 val laneW = xr - xl
                 if (laneW > w * 0.2) {
                     offset = (cx - (xl + xr) / 2.0) / laneW
+                    learn(laneW / w)
                 }
 
                 val overlay = newMat()
@@ -201,6 +234,18 @@ class LaneDetector {
                 Core.addWeighted(
                     overlay, overlayStrength, rgba, 1.0 - overlayStrength, 0.0, rgba
                 )
+            } else if (learnedSamples >= minLearnSamples && !learnedWidthRatio.isNaN()) {
+                // فقط یک خط: با عرض یادگرفته‌شده موقعیت رو تخمین بزن
+                val lw = learnedWidthRatio * w
+                if (hasL) {
+                    val center = xAt(left, yBottom) + lw / 2.0
+                    offset = (cx - center) / lw
+                    estimated = true
+                } else if (hasR) {
+                    val center = xAt(right, yBottom) - lw / 2.0
+                    offset = (cx - center) / lw
+                    estimated = true
+                }
             }
 
             val lineColor = Scalar(255.0, 200.0, 0.0, 255.0)
@@ -224,7 +269,8 @@ class LaneDetector {
             return Result(
                 out, hasL, hasR, offset,
                 if (hasL) doubleArrayOf(left.m, left.b) else null,
-                if (hasR) doubleArrayOf(right.m, right.b) else null
+                if (hasR) doubleArrayOf(right.m, right.b) else null,
+                estimated
             )
         } finally {
             for (m in mats) m.release()
