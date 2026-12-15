@@ -26,6 +26,7 @@ import java.io.File
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.max
 
 /** تصویر دوربین رو صاف (چرخیده‌شده) به Bitmap تبدیل می‌کنه. */
 fun ImageProxy.toUprightBitmap(): Bitmap {
@@ -149,6 +150,14 @@ class LanePipeline private constructor(context: Context) {
     @Volatile private var lastInfo: String = ""
     private var frameCount = 0
 
+    // فیلتر ماشین جلو: ماندگاری داخل لاین و حذف ماشین روبه‌رو
+    private var inLaneFrames = 0
+    private var gapFrames = 0
+    private var prevDist = Double.NaN
+    private var prevDistT = 0L
+    private var closingEma = 0.0
+    private var oncomingFrames = 0
+
     private val warnThreshold = 0.25
 
     init {
@@ -184,6 +193,11 @@ class LanePipeline private constructor(context: Context) {
     fun resetTracking() {
         laneDetector.reset()
         warner.reset()
+        inLaneFrames = 0
+        gapFrames = 0
+        prevDist = Double.NaN
+        closingEma = 0.0
+        oncomingFrames = 0
     }
 
     // ---------------- یادگیری ----------------
@@ -246,18 +260,45 @@ class LanePipeline private constructor(context: Context) {
 
     // ---------------- پردازش ----------------
 
-    /** آیا ماشین داخل لاین خودمونه؟ اگه لاین پیدا نشده، همه ماشین‌ها قبول می‌شن. */
-    private fun inMyLane(v: VehicleDetector.Vehicle, lane: LaneDetector.Result): Boolean {
+    /**
+     * آیا ماشین دقیقاً داخل لاین خودمونه؟ (فقط ۷۶٪ وسط لاین حساب می‌شه)
+     * - دو خط پیدا شده: مرز واقعی لاین
+     * - یک خط پیدا شده: با عرض یادگرفته‌شده لاین، مرز دیگه تخمین زده می‌شه
+     * - هیچ خطی نیست: فقط باریکه وسط تصویر
+     */
+    private fun inMyLane(
+        v: VehicleDetector.Vehicle,
+        lane: LaneDetector.Result,
+        w: Int,
+        h: Int
+    ): Boolean {
         val l = lane.leftLine
         val r = lane.rightLine
-        if (l == null || r == null) return true
         val y = v.box.bottom.toDouble()
-        val xl = (y - l[1]) / l[0]
-        val xr = (y - r[1]) / r[0]
-        val w = xr - xl
-        if (w <= 0) return true
-        val cx = v.box.centerX()
-        return cx > xl - w * 0.1 && cx < xr + w * 0.1
+        val cx = v.box.centerX().toDouble()
+
+        if (l != null && r != null) {
+            val xl = (y - l[1]) / l[0]
+            val xr = (y - r[1]) / r[0]
+            val lw = xr - xl
+            if (lw > 0) return cx > xl + lw * 0.12 && cx < xr - lw * 0.12
+        }
+
+        // عرض لاین در ارتفاع y (تقریبی): در پایین تصویر بزرگ‌تر، دورتر کوچک‌تر
+        val ratio = laneDetector.learnedWidthRatio
+        val learned = laneDetector.learnedSamples >= 30 && !ratio.isNaN()
+        val scale = ((y - h * 0.45) / (h * 0.95 - h * 0.45)).coerceIn(0.15, 1.3)
+        val lwAt = if (learned) ratio * w * scale else w * 0.35 * scale
+
+        if (l != null) {
+            val xl = (y - l[1]) / l[0]
+            return cx > xl + lwAt * 0.12 && cx < xl + lwAt * 0.88
+        }
+        if (r != null) {
+            val xr = (y - r[1]) / r[0]
+            return cx < xr - lwAt * 0.12 && cx > xr - lwAt * 0.88
+        }
+        return cx > w * 0.40 && cx < w * 0.60
     }
 
     fun processFrame(src: Bitmap, timeMs: Long, useGpsSpeed: Boolean): Output {
@@ -281,16 +322,55 @@ class LanePipeline private constructor(context: Context) {
             aiMask?.release()
         }
 
-        val vehicleAll = try {
-            vehicleDetector.detect(bmp)
+        val vehicleAll: List<VehicleDetector.Vehicle> = try {
+            vehicleDetector.detectAll(bmp)
         } catch (e: Exception) {
             Log.e(TAG, "vehicle detect failed", e)
-            null
+            emptyList()
         }
-        val vehicle = vehicleAll?.takeIf { inMyLane(it, lane) }
-        lastVehicle = vehicle
 
+        // ۱) فقط ماشین‌های داخل لاین خودمون؛ نزدیک‌ترین‌شون
+        val candidate = vehicleAll
+            .filter { inMyLane(it, lane, bmp.width, bmp.height) }
+            .maxByOrNull { it.box.bottom }
+
+        // ۲) باید چند فریم پشت‌سرهم داخل لاین باشه (ماشینی که فقط از کنار رد می‌شه حساب نمی‌شه)
+        if (candidate != null) {
+            inLaneFrames++
+            gapFrames = 0
+        } else {
+            gapFrames++
+            if (gapFrames > 2) inLaneFrames = 0
+        }
+        var vehicle: VehicleDetector.Vehicle? = null
+        if (candidate != null && inLaneFrames >= MIN_LANE_FRAMES) vehicle = candidate
+
+        // ۳) ماشین روبه‌رو: سرعت نزدیک شدنش از سرعت خودمون (GPS) بیشتره
         val own = if (useGpsSpeed) speedMps else 0.0
+        if (vehicle != null) {
+            val d = vehicle.distanceM
+            val dt = (timeMs - prevDistT) / 1000.0
+            if (!prevDist.isNaN() && dt > 0.01 && dt < 1.5) {
+                val raw = (prevDist - d) / dt
+                closingEma = closingEma * 0.7 + raw * 0.3
+            } else {
+                closingEma = 0.0
+            }
+            prevDist = d
+            prevDistT = timeMs
+            if (own >= ONCOMING_MIN_OWN_MPS && closingEma > own * 1.35 + 2.0) {
+                oncomingFrames++
+            } else {
+                oncomingFrames = max(0, oncomingFrames - 1)
+            }
+            if (oncomingFrames >= 3) vehicle = null
+        } else {
+            prevDist = Double.NaN
+            closingEma = 0.0
+            oncomingFrames = 0
+        }
+
+        lastVehicle = vehicle
         val state = warner.update(vehicle?.distanceM, timeMs, own)
 
         drawVehicle(lane.bitmap, vehicle, state)
@@ -302,7 +382,8 @@ class LanePipeline private constructor(context: Context) {
             "leftLine=${lane.leftLine?.toList()} rightLine=${lane.rightLine?.toList()} " +
             "learnedWidthRatio=${laneDetector.learnedWidthRatio} " +
             "learnedSamples=${laneDetector.learnedSamples} zeroOffset=$zeroOffset " +
-            "vehicleDistance=${vehicle?.distanceM}"
+            "vehicleDistance=${vehicle?.distanceM} vehiclesSeen=${vehicleAll.size} " +
+            "inLaneFrames=$inLaneFrames closing=$closingEma oncoming=$oncomingFrames"
 
         frameCount++
         if (frameCount % 100 == 0) saveLearning()
@@ -402,6 +483,11 @@ class LanePipeline private constructor(context: Context) {
 
     companion object {
         private const val TAG = "LanePipeline"
+
+        // چند فریم پشت‌سرهم داخل لاین بودن تا ماشین جلو حساب بشه
+        private const val MIN_LANE_FRAMES = 3
+        // حداقل سرعت خودمون (m/s، حدود ۱۴ km/h) برای تشخیص ماشین روبه‌رو
+        private const val ONCOMING_MIN_OWN_MPS = 4.0
 
         @Volatile
         private var instance: LanePipeline? = null
