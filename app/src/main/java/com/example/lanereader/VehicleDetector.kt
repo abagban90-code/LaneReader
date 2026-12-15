@@ -22,7 +22,7 @@ import kotlin.math.min
 import kotlin.math.tan
 
 /**
- * تشخیص ماشین جلویی و تخمین فاصله با عرض واقعی خودرو.
+ * تشخیص ماشین و تخمین فاصله با عرض واقعی خودرو.
  * مدل اصلی: YOLOX (فایل assets/yolox.onnx با ONNX Runtime).
  * اگه اون فایل نبود یا بارگذاری نشد، مدل قبلی EfficientDet-Lite0 (MediaPipe) استفاده می‌شه.
  * فاصله = عرض واقعی × فاصله کانونی / عرض کادر در تصویر
@@ -80,35 +80,40 @@ class VehicleDetector(context: Context) {
         "motorcycle" to 0.8
     )
 
-    /** نزدیک‌ترین وسیله نقلیه در مسیر جلو (وسط تصویر) یا null */
+    /** همه وسایل نقلیه تقریباً داخل تصویر (فیلتر لاین بعداً توی LanePipeline انجام می‌شه) */
     @Synchronized
-    fun detect(bmp: Bitmap): Vehicle? {
+    fun detectAll(bmp: Bitmap): List<Vehicle> = collect(bmp, 0.05f, 0.95f)
+
+    /** نزدیک‌ترین وسیله نقلیه در وسط تصویر یا null (روش قدیمی) */
+    @Synchronized
+    fun detect(bmp: Bitmap): Vehicle? =
+        collect(bmp, 0.28f, 0.72f).maxByOrNull { it.box.bottom }
+
+    private fun collect(bmp: Bitmap, lo: Float, hi: Float): List<Vehicle> {
         val w = bmp.width
-        var best: Vehicle? = null
+        val out = ArrayList<Vehicle>()
 
         fun consider(box: RectF, name: String, score: Float) {
             val realW = widths[name] ?: return
             val cx = box.centerX()
-            if (cx < w * 0.28f || cx > w * 0.72f) return
+            if (cx < w * lo || cx > w * hi) return
             if (box.width() < w * 0.04f) return
             val dist = realW * focalRatio * w / box.width()
-            val v = Vehicle(RectF(box), name, score, realW, w, dist)
-            val b = best
-            if (b == null || v.box.bottom > b.box.bottom) best = v
+            out.add(Vehicle(RectF(box), name, score, realW, w, dist))
         }
 
         val y = yolo
         if (y != null) {
             for (d in y.detect(bmp)) consider(d.box, d.name, d.score)
         } else {
-            val m = mp ?: return null
+            val m = mp ?: return out
             val result = m.detect(BitmapImageBuilder(bmp).build())
             for (det in result.detections()) {
                 val cat = det.categories().firstOrNull() ?: continue
                 consider(RectF(det.boundingBox()), cat.categoryName().lowercase(), cat.score())
             }
         }
-        return best
+        return out
     }
 
     /** کالیبره: وقتی ماشین جلویی دقیقاً knownMeters متر جلوتره */
