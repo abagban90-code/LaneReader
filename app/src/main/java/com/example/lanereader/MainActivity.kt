@@ -21,6 +21,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -43,7 +44,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var speedo: SpeedometerView
     private lateinit var road: RoadView
     private lateinit var aiButton: Button
+    private lateinit var roiPanel: LinearLayout
+    private lateinit var roiTopLabel: TextView
+    private lateinit var roiBottomLabel: TextView
+    private lateinit var roiTopSeek: SeekBar
+    private lateinit var roiBottomSeek: SeekBar
     private var roadMode = false
+    private var roiChanged = false
 
     private var gps: GpsSpeed? = null
     private var speedEnabled = false
@@ -80,8 +87,16 @@ class MainActivity : ComponentActivity() {
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
         updateAiButton()
 
+        // restore the saved detection area (ROI)
+        val lp = getSharedPreferences("lane", MODE_PRIVATE)
+        pipeline.laneDetector.setRoi(
+            lp.getFloat("roiTop", 0.67f).toDouble(),
+            lp.getFloat("roiBottom", 0.95f).toDouble()
+        )
+        syncRoiUi()
+
         // saved view (lane or road)
-        setRoadMode(getSharedPreferences("lane", MODE_PRIVATE).getBoolean("roadMode", false))
+        setRoadMode(lp.getBoolean("roadMode", false))
 
         if (!pipeline.vehicleDetector.available) {
             distanceView.text = "Car detection unavailable (model not loaded)"
@@ -173,6 +188,64 @@ class MainActivity : ComponentActivity() {
             }
         )
 
+        // ---- ROI panel: adjust where lanes are searched (horizon and hood) ----
+        roiPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xDD000000.toInt())
+            setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
+            visibility = View.GONE
+        }
+        roiTopLabel = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f }
+        roiTopSeek = SeekBar(this).apply { max = 70 }      // 15% .. 85%
+        roiBottomLabel = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f }
+        roiBottomSeek = SeekBar(this).apply { max = 45 }   // 55% .. 100%
+        roiPanel.addView(roiTopLabel)
+        roiPanel.addView(roiTopSeek)
+        roiPanel.addView(roiBottomLabel)
+        roiPanel.addView(roiBottomSeek)
+
+        val roiButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        roiButtons.addView(makeButton("Reset", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
+            pipeline.laneDetector.setRoi(0.67, 0.95)
+            roiChanged = true
+            syncRoiUi()
+        })
+        roiButtons.addView(makeButton("Done", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+            finishRoi()
+        })
+        roiPanel.addView(roiButtons)
+
+        roiTopSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val d = pipeline.laneDetector
+                d.setRoi((p + 15) / 100.0, d.roiBottomRatio)
+                roiChanged = true
+                syncRoiUi()
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        roiBottomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val d = pipeline.laneDetector
+                d.setRoi(d.roiTopRatio, (p + 55) / 100.0)
+                roiChanged = true
+                syncRoiUi()
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        root.addView(
+            roiPanel,
+            FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM).apply {
+                bottomMargin = (70 * density).toInt()
+            }
+        )
+
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
@@ -200,6 +273,9 @@ class MainActivity : ComponentActivity() {
         })
         bar.addView(makeButton("Calib Dist", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
             calibrateDistance()
+        })
+        bar.addView(makeButton("ROI", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+            toggleRoiPanel()
         })
         aiButton = makeButton("Lane: loading AI…", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { toggleAi() }
         bar.addView(aiButton)
@@ -256,6 +332,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------------- ROI (detection area) ----------------
+
+    private fun syncRoiUi() {
+        val d = pipeline.laneDetector
+        val t = (d.roiTopRatio * 100).toInt()
+        val b = (d.roiBottomRatio * 100).toInt()
+        roiTopLabel.text = "Top / horizon: $t%   (drag down to search less far)"
+        roiBottomLabel.text = "Bottom / hood: $b%   (drag up to hide the hood)"
+        roiTopSeek.progress = (t - 15).coerceIn(0, 70)
+        roiBottomSeek.progress = (b - 55).coerceIn(0, 45)
+    }
+
+    private fun toggleRoiPanel() {
+        if (roiPanel.visibility == View.VISIBLE) {
+            finishRoi()
+        } else {
+            if (roadMode) setRoadMode(false)
+            syncRoiUi()
+            roiPanel.visibility = View.VISIBLE
+            Toast.makeText(
+                this,
+                "The yellow outline is the search area. Fit it between the horizon and the hood.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun finishRoi() {
+        roiPanel.visibility = View.GONE
+        val d = pipeline.laneDetector
+        getSharedPreferences("lane", MODE_PRIVATE).edit()
+            .putFloat("roiTop", d.roiTopRatio.toFloat())
+            .putFloat("roiBottom", d.roiBottomRatio.toFloat())
+            .apply()
+        if (roiChanged) {
+            // lane width is measured at the bottom of the area, so learn it again
+            pipeline.resetLearning()
+            pipeline.laneDetector.reset()
+            roiChanged = false
+            Toast.makeText(this, "Saved. Lane width will be learned again.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun setRoadMode(on: Boolean) {
         roadMode = on
         getSharedPreferences("lane", MODE_PRIVATE).edit().putBoolean("roadMode", on).apply()
@@ -263,6 +382,7 @@ class MainActivity : ComponentActivity() {
         imageView.visibility = if (on) View.GONE else View.VISIBLE
         statusView.visibility = if (on) View.GONE else View.VISIBLE
         speedo.visibility = if (on) View.GONE else View.VISIBLE
+        if (on) roiPanel.visibility = View.GONE
     }
 
     private fun saveWrongFrame() {
