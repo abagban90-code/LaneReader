@@ -42,6 +42,8 @@
 
         <activity
             android:name=".ProbeActivity"
+            android:icon="@mipmap/probe_icon"
+            android:roundIcon="@mipmap/probe_icon"
             android:label="AUX Probe"
             android:exported="true">
             <intent-filter>
