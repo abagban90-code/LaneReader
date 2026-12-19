@@ -18,6 +18,7 @@ import kotlin.math.hypot
  * ۱) کلاسیک: رنگ سفید/زرد + لبه‌یاب تطبیقی (Canny)
  * ۲) هوش مصنوعی: ماسک خط جاده از مدل TwinLiteNet (اگه aiMask داده بشه)
  * یادگیری: عرض معمول لاین از رانندگی یاد گرفته می‌شه و وقتی فقط یک خط پیدا بشه، موقعیت تخمین زده می‌شه.
+ * ناحیه تشخیص (ROI) با setRoi قابل تنظیمه: بالا = افق، پایین = بالای کاپوت.
  */
 class LaneDetector {
 
@@ -56,9 +57,20 @@ class LaneDetector {
         learnedSamples = samples
     }
 
+    // ---- ناحیه تشخیص (قابل تنظیم) ----
+    /** بالای ناحیه (افق) به‌صورت نسبتی از ارتفاع تصویر: ۰ = بالا، ۱ = پایین */
+    @Volatile var roiTopRatio = 0.67
+    /** پایین ناحیه (بالای کاپوت) */
+    @Volatile var roiBottomRatio = 0.95
+
+    fun setRoi(top: Double, bottom: Double) {
+        val b = bottom.coerceIn(0.55, 1.0)
+        val t = top.coerceIn(0.15, b - 0.10)
+        roiTopRatio = t
+        roiBottomRatio = b
+    }
+
     // ---- پارامترهایی که ممکنه لازم باشه تنظیم کنید ----
-    private val roiTopRatio = 0.67
-    private val roiBottomRatio = 0.95
     private val roiTopHalfWidth = 0.08
     private val houghThreshold = 20
     private val houghMinLength = 25.0
