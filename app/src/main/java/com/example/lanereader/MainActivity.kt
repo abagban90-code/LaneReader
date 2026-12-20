@@ -9,11 +9,14 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.media.MediaMetadataRetriever
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -46,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var road: RoadView
     private lateinit var aiButton: Button
     private lateinit var camButton: Button
+    private lateinit var bar: LinearLayout
     private lateinit var roiPanel: LinearLayout
     private lateinit var roiTopLabel: TextView
     private lateinit var roiBottomLabel: TextView
@@ -67,6 +71,17 @@ class MainActivity : ComponentActivity() {
     private val analysisExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile private var videoRunning = false
+
+    // button bar: appears on touch, fades after 3 seconds
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var swallowTouch = false
+    private val hideBarRunnable = Runnable {
+        if (roiPanel.visibility != View.VISIBLE) {
+            bar.animate().alpha(0f).setDuration(400).withEndAction {
+                if (bar.alpha == 0f) bar.visibility = View.INVISIBLE
+            }.start()
+        }
+    }
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
@@ -92,6 +107,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         buildUi()
+        showBar()
 
         pipeline = LanePipeline.get(this)
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
@@ -217,12 +233,12 @@ class MainActivity : ComponentActivity() {
         roiPanel.addView(roiBottomSeek)
 
         val roiButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        roiButtons.addView(makeButton("Reset", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
+        roiButtons.addView(makeButton("Reset") {
             pipeline.laneDetector.setRoi(0.67, 0.95)
             roiChanged = true
             syncRoiUi()
         })
-        roiButtons.addView(makeButton("Done", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+        roiButtons.addView(makeButton("Done") {
             finishRoi()
         })
         roiPanel.addView(roiButtons)
@@ -258,7 +274,7 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        val bar = LinearLayout(this).apply {
+        bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding((4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt())
             background = GradientDrawable(
@@ -267,21 +283,21 @@ class MainActivity : ComponentActivity() {
             )
             elevation = 10 * density
         }
-        bar.addView(makeButton("Camera", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
+        bar.addView(makeButton("Camera") {
             videoRunning = false
             pipeline.resetTracking()
         })
         // Cam: tap = next camera. Long press = rotate the picture 90 degrees (Camera2 mode)
-        camButton = makeButton("Cam: Auto", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { cycleCamera() }
+        camButton = makeButton("Cam: Auto") { cycleCamera() }
         camButton.setOnLongClickListener {
             rotateCamera()
             true
         }
         bar.addView(camButton)
-        bar.addView(makeButton("Video", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
+        bar.addView(makeButton("Video") {
             pickVideo.launch("video/*")
         })
-        bar.addView(makeButton("Calib Lane", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+        bar.addView(makeButton("Calib Lane") {
             val o = pipeline.lastOffset
             if (o.isNaN()) {
                 Toast.makeText(this, "Both lines not found yet", Toast.LENGTH_SHORT).show()
@@ -290,17 +306,17 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "Lane center set", Toast.LENGTH_SHORT).show()
             }
         })
-        bar.addView(makeButton("Calib Dist", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+        bar.addView(makeButton("Calib Dist") {
             calibrateDistance()
         })
-        bar.addView(makeButton("ROI", 0xFF4F8F6B.toInt(), 0xFF1E3A2B.toInt()) {
+        bar.addView(makeButton("ROI") {
             toggleRoiPanel()
         })
-        aiButton = makeButton("Lane: loading AI…", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { toggleAi() }
+        aiButton = makeButton("Lane: loading AI…") { toggleAi() }
         bar.addView(aiButton)
 
         // "Wrong": save the frame for learning. Long press: reset lane-width learning
-        val wrongButton = makeButton("Wrong", 0xFFB05555.toInt(), 0xFF4A1B1B.toInt()) { saveWrongFrame() }
+        val wrongButton = makeButton("Wrong") { saveWrongFrame() }
         wrongButton.setOnLongClickListener {
             pipeline.resetLearning()
             Toast.makeText(this, "Lane learning reset", Toast.LENGTH_SHORT).show()
@@ -308,26 +324,26 @@ class MainActivity : ComponentActivity() {
         }
         bar.addView(wrongButton)
 
-        bar.addView(makeButton("View", 0xFFC98A3A.toInt(), 0xFF5A3A12.toInt()) {
+        bar.addView(makeButton("View") {
             setRoadMode(!roadMode)
         })
-        bar.addView(makeButton("Float", 0xFF7A5BA8.toInt(), 0xFF2E1F4A.toInt()) { startOverlay() })
+        bar.addView(makeButton("Float") { startOverlay() })
 
         root.addView(bar, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
         setContentView(root)
     }
 
-    /** 3D-style button: gradient, light edge, shadow and pressed state. */
-    private fun makeButton(label: String, topColor: Int, bottomColor: Int, onClick: () -> Unit): Button {
+    /** Industrial steel button: one color, turns amber while pressed. */
+    private fun makeButton(label: String, onClick: () -> Unit): Button {
         val d = resources.displayMetrics.density
         fun layer(t: Int, b: Int) = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(t, b)
         ).apply {
-            cornerRadius = 12 * d
-            setStroke(maxOf(1, d.toInt()), 0x66FFFFFF)
+            cornerRadius = 10 * d
+            setStroke(maxOf(1, d.toInt()), 0x55FFFFFF)
         }
-        val normal = layer(topColor, bottomColor)
-        val pressed = layer(bottomColor, topColor)
+        val normal = layer(0xFF5A6572.toInt(), 0xFF2A3139.toInt())
+        val pressed = layer(0xFFF4B042.toInt(), 0xFFB8700F.toInt())
         val states = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), pressed)
             addState(intArrayOf(), normal)
@@ -349,6 +365,34 @@ class MainActivity : ComponentActivity() {
                 setMargins((2 * d).toInt(), 0, (2 * d).toInt(), 0)
             }
         }
+    }
+
+    // ---------------- show / hide the button bar ----------------
+
+    private fun showBar() {
+        bar.animate().cancel()
+        bar.visibility = View.VISIBLE
+        bar.alpha = 1f
+        uiHandler.removeCallbacks(hideBarRunnable)
+        uiHandler.postDelayed(hideBarRunnable, 3000)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            // a touch that only wakes the bar must not press a button under the finger
+            swallowTouch = bar.visibility != View.VISIBLE || bar.alpha < 0.5f
+            showBar()
+        } else if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
+            uiHandler.removeCallbacks(hideBarRunnable)
+            uiHandler.postDelayed(hideBarRunnable, 3000)
+        }
+        if (swallowTouch) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                swallowTouch = false
+            }
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     // ---------------- camera choice ----------------
@@ -471,6 +515,7 @@ class MainActivity : ComponentActivity() {
 
     private fun finishRoi() {
         roiPanel.visibility = View.GONE
+        showBar()
         val d = pipeline.laneDetector
         getSharedPreferences("lane", MODE_PRIVATE).edit()
             .putFloat("roiTop", d.roiTopRatio.toFloat())
@@ -730,6 +775,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
         videoRunning = false
         cam2?.stop()
         pipeline.onAiReady = null
