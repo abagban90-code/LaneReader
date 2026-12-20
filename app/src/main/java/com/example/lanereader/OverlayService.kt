@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -54,6 +56,7 @@ class OverlayService : LifecycleService() {
 
     private var gps: GpsSpeed? = null
     private var analysisUse: ImageAnalysis? = null
+    private var cam2: Cam2Source? = null
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("overlay", MODE_PRIVATE) }
@@ -81,6 +84,20 @@ class OverlayService : LifecycleService() {
             dm.getDisplay(Display.DEFAULT_DISPLAY).rotation
         } catch (e: Exception) {
             Surface.ROTATION_0
+        }
+    }
+
+    /** Industrial steel look, amber while pressed (same as the main screen) */
+    private fun steelBackground(): StateListDrawable {
+        fun layer(t: Int, b: Int) = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(t, b)
+        ).apply {
+            cornerRadius = dp(8).toFloat()
+            setStroke(1, 0x55FFFFFF)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), layer(0xFFF4B042.toInt(), 0xFFB8700F.toInt()))
+            addState(intArrayOf(), layer(0xFF5A6572.toInt(), 0xFF2A3139.toInt()))
         }
     }
 
@@ -276,7 +293,7 @@ class OverlayService : LifecycleService() {
                 textSize = 18f
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
-                setBackgroundColor(0xBB000000.toInt())
+                background = steelBackground()
                 setOnClickListener {
                     onClick()
                     showControls()
@@ -310,7 +327,7 @@ class OverlayService : LifecycleService() {
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xBB000000.toInt())
+            background = steelBackground()
             visibility = View.GONE
         }
         r.addView(handle, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END))
@@ -424,10 +441,24 @@ class OverlayService : LifecycleService() {
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                 statusView.text = "Camera started"
             } catch (e: Exception) {
-                Log.e(TAG, "camera start failed", e)
-                statusView.text = "Camera error: ${e.message}"
+                // CameraX can not use this device (car head unit): open with Camera2
+                Log.e(TAG, "CameraX failed, switching to Camera2", e)
+                startCamera2()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun startCamera2() {
+        val c = cam2 ?: Cam2Source(this).also { cam2 = it }
+        c.extraRotation = lanePrefs.getInt("camRot", 0)
+        c.start(
+            lanePrefs.getString("camId", null),
+            { bmp ->
+                val out = pipeline.processFrame(bmp, android.os.SystemClock.elapsedRealtime(), true)
+                main.post { show(out) }
+            },
+            { msg -> main.post { if (root != null) statusView.text = msg } }
+        )
     }
 
     private fun handleFrame(proxy: ImageProxy) {
@@ -478,6 +509,7 @@ class OverlayService : LifecycleService() {
         } catch (_: Exception) {
         }
         gps?.stop()
+        cam2?.stop()
         root?.let {
             try {
                 wm.removeView(it)
