@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -44,6 +46,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var speedo: SpeedometerView
     private lateinit var road: RoadView
     private lateinit var aiButton: Button
+    private lateinit var camButton: Button
     private lateinit var roiPanel: LinearLayout
     private lateinit var roiTopLabel: TextView
     private lateinit var roiBottomLabel: TextView
@@ -51,6 +54,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var roiBottomSeek: SeekBar
     private var roadMode = false
     private var roiChanged = false
+
+    /** null = automatic (back camera). Otherwise a Camera2 id such as "0", "1", "2" */
+    private var camChoice: String? = null
+    private var cameraProvider: ProcessCameraProvider? = null
 
     private var gps: GpsSpeed? = null
     private var speedEnabled = false
@@ -87,13 +94,15 @@ class MainActivity : ComponentActivity() {
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
         updateAiButton()
 
-        // restore the saved detection area (ROI)
+        // restore the saved detection area (ROI) and camera choice
         val lp = getSharedPreferences("lane", MODE_PRIVATE)
         pipeline.laneDetector.setRoi(
             lp.getFloat("roiTop", 0.67f).toDouble(),
             lp.getFloat("roiBottom", 0.95f).toDouble()
         )
         syncRoiUi()
+        camChoice = lp.getString("camId", null)
+        updateCamButton()
 
         // saved view (lane or road)
         setRoadMode(lp.getBoolean("roadMode", false))
@@ -259,6 +268,8 @@ class MainActivity : ComponentActivity() {
             videoRunning = false
             pipeline.resetTracking()
         })
+        camButton = makeButton("Cam: Auto", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { cycleCamera() }
+        bar.addView(camButton)
         bar.addView(makeButton("Video", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
             pickVideo.launch("video/*")
         })
@@ -319,7 +330,7 @@ class MainActivity : ComponentActivity() {
             stateListAnimator = null
             elevation = 6 * d
             isAllCaps = false
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
             setShadowLayer(2f, 0f, 2f, 0xFF000000.toInt())
             typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -327,9 +338,72 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             ).apply {
-                setMargins((3 * d).toInt(), 0, (3 * d).toInt(), 0)
+                setMargins((2 * d).toInt(), 0, (2 * d).toInt(), 0)
             }
         }
+    }
+
+    // ---------------- camera choice ----------------
+
+    private fun updateCamButton() {
+        camButton.text = "Cam: " + (camChoice ?: "Auto")
+    }
+
+    /** Cycle: Auto -> each camera id CameraX can see -> Auto ... */
+    private fun cycleCamera() {
+        val provider = cameraProvider
+        if (provider == null) {
+            Toast.makeText(this, "Camera not started yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ids = ArrayList<String>()
+        for (info in provider.availableCameraInfos) {
+            try {
+                ids.add(Camera2CameraInfo.from(info).cameraId)
+            } catch (e: Exception) {
+                Log.w(TAG, "camera id unreadable", e)
+            }
+        }
+        val options = ArrayList<String?>()
+        options.add(null)
+        options.addAll(ids.sorted())
+        val idx = options.indexOf(camChoice)
+        camChoice = options[(idx + 1) % options.size]
+        getSharedPreferences("lane", MODE_PRIVATE).edit()
+            .apply { if (camChoice == null) remove("camId") else putString("camId", camChoice) }
+            .apply()
+        updateCamButton()
+
+        // report what Android has vs what CameraX can use
+        val all = try {
+            (getSystemService(CAMERA_SERVICE) as CameraManager).cameraIdList.joinToString(",")
+        } catch (e: Exception) {
+            "?"
+        }
+        Toast.makeText(
+            this,
+            "Android cameras: [$all]   CameraX can use: [${ids.sorted().joinToString(",")}]",
+            Toast.LENGTH_LONG
+        ).show()
+
+        videoRunning = false
+        pipeline.resetTracking()
+        startCamera()
+    }
+
+    private fun buildSelector(): CameraSelector {
+        val id = camChoice ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        return CameraSelector.Builder()
+            .addCameraFilter { infos ->
+                infos.filter { info ->
+                    try {
+                        Camera2CameraInfo.from(info).cameraId == id
+                    } catch (e: Exception) {
+                        false
+                    }
+                }
+            }
+            .build()
     }
 
     // ---------------- ROI (detection area) ----------------
@@ -490,14 +564,26 @@ class MainActivity : ComponentActivity() {
         future.addListener({
             try {
                 val provider = future.get()
+                cameraProvider = provider
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
                 analysis.setAnalyzer(analysisExecutor) { proxy -> handleCameraFrame(proxy) }
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-                statusView.text = "Camera started"
+                try {
+                    provider.bindToLifecycle(this, buildSelector(), analysis)
+                    statusView.text = "Camera started (" + (camChoice ?: "auto") + ")"
+                } catch (e: Exception) {
+                    Log.e(TAG, "selected camera failed: $camChoice", e)
+                    val failed = camChoice
+                    camChoice = null
+                    getSharedPreferences("lane", MODE_PRIVATE).edit().remove("camId").apply()
+                    updateCamButton()
+                    provider.unbindAll()
+                    provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                    statusView.text = "Camera $failed failed, back to auto"
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "camera start failed", e)
                 statusView.text = "Camera error: ${e.message}"
