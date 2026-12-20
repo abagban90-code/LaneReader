@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
-import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -55,9 +54,13 @@ class MainActivity : ComponentActivity() {
     private var roadMode = false
     private var roiChanged = false
 
-    /** null = automatic (back camera). Otherwise a Camera2 id such as "0", "1", "2" */
+    /** null = automatic. Otherwise a camera id such as "0", "1", "2" */
     private var camChoice: String? = null
     private var cameraProvider: ProcessCameraProvider? = null
+
+    /** true when CameraX can not use this device's cameras: we open them directly with Camera2 */
+    private var useCam2 = false
+    private var cam2: Cam2Source? = null
 
     private var gps: GpsSpeed? = null
     private var speedEnabled = false
@@ -268,7 +271,12 @@ class MainActivity : ComponentActivity() {
             videoRunning = false
             pipeline.resetTracking()
         })
+        // Cam: tap = next camera. Long press = rotate the picture 90 degrees (Camera2 mode)
         camButton = makeButton("Cam: Auto", 0xFF3E8FA8.toInt(), 0xFF16384A.toInt()) { cycleCamera() }
+        camButton.setOnLongClickListener {
+            rotateCamera()
+            true
+        }
         bar.addView(camButton)
         bar.addView(makeButton("Video", 0xFF5B6B85.toInt(), 0xFF252C3A.toInt()) {
             pickVideo.launch("video/*")
@@ -349,13 +357,20 @@ class MainActivity : ComponentActivity() {
         camButton.text = "Cam: " + (camChoice ?: "Auto")
     }
 
-    /** Cycle: Auto -> each camera id CameraX can see -> Auto ... */
+    private fun saveCamChoice() {
+        getSharedPreferences("lane", MODE_PRIVATE).edit()
+            .apply { if (camChoice == null) remove("camId") else putString("camId", camChoice) }
+            .apply()
+        updateCamButton()
+    }
+
+    /** Cycle: Auto -> each camera id -> Auto ... */
     private fun cycleCamera() {
-        val provider = cameraProvider
-        if (provider == null) {
-            Toast.makeText(this, "Camera not started yet", Toast.LENGTH_SHORT).show()
+        if (useCam2 || cameraProvider == null) {
+            cycleCam2()
             return
         }
+        val provider = cameraProvider ?: return
         val ids = ArrayList<String>()
         for (info in provider.availableCameraInfos) {
             try {
@@ -369,26 +384,47 @@ class MainActivity : ComponentActivity() {
         options.addAll(ids.sorted())
         val idx = options.indexOf(camChoice)
         camChoice = options[(idx + 1) % options.size]
-        getSharedPreferences("lane", MODE_PRIVATE).edit()
-            .apply { if (camChoice == null) remove("camId") else putString("camId", camChoice) }
-            .apply()
-        updateCamButton()
-
-        // report what Android has vs what CameraX can use
-        val all = try {
-            (getSystemService(CAMERA_SERVICE) as CameraManager).cameraIdList.joinToString(",")
-        } catch (e: Exception) {
-            "?"
-        }
-        Toast.makeText(
-            this,
-            "Android cameras: [$all]   CameraX can use: [${ids.sorted().joinToString(",")}]",
-            Toast.LENGTH_LONG
-        ).show()
-
+        saveCamChoice()
         videoRunning = false
         pipeline.resetTracking()
         startCamera()
+    }
+
+    private fun cycleCam2() {
+        val c = cam2 ?: Cam2Source(this).also { cam2 = it }
+        val ids = c.ids()
+        if (ids.isEmpty()) {
+            Toast.makeText(this, "Android reports no cameras", Toast.LENGTH_LONG).show()
+            return
+        }
+        val options = ArrayList<String?>()
+        options.add(null)
+        options.addAll(ids.sorted())
+        val idx = options.indexOf(camChoice)
+        camChoice = options[(idx + 1) % options.size]
+        saveCamChoice()
+        Toast.makeText(
+            this,
+            "Cameras: " + ids.sorted().joinToString("  ") { c.describe(it) },
+            Toast.LENGTH_LONG
+        ).show()
+        useCam2 = true
+        videoRunning = false
+        pipeline.resetTracking()
+        startCamera2()
+    }
+
+    /** Long press on Cam: rotate the picture by 90 degrees (Camera2 mode only) */
+    private fun rotateCamera() {
+        if (!useCam2) {
+            Toast.makeText(this, "Rotation works in Camera2 mode only", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val prefs = getSharedPreferences("lane", MODE_PRIVATE)
+        val r = (prefs.getInt("camRot", 0) + 90) % 360
+        prefs.edit().putInt("camRot", r).apply()
+        cam2?.extraRotation = r
+        Toast.makeText(this, "Picture rotation: $r°", Toast.LENGTH_SHORT).show()
     }
 
     private fun buildSelector(): CameraSelector {
@@ -560,6 +596,10 @@ class MainActivity : ComponentActivity() {
     // ---------------- camera ----------------
 
     private fun startCamera() {
+        if (useCam2) {
+            startCamera2()
+            return
+        }
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             try {
@@ -578,17 +618,33 @@ class MainActivity : ComponentActivity() {
                     Log.e(TAG, "selected camera failed: $camChoice", e)
                     val failed = camChoice
                     camChoice = null
-                    getSharedPreferences("lane", MODE_PRIVATE).edit().remove("camId").apply()
-                    updateCamButton()
+                    saveCamChoice()
                     provider.unbindAll()
                     provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                     statusView.text = "Camera $failed failed, back to auto"
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "camera start failed", e)
-                statusView.text = "Camera error: ${e.message}"
+                // CameraX can not use this device (common on car head units): open with Camera2
+                Log.e(TAG, "CameraX failed, switching to Camera2", e)
+                useCam2 = true
+                startCamera2()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun startCamera2() {
+        if (!granted(Manifest.permission.CAMERA) || !pipeline.opencvReady) return
+        val c = cam2 ?: Cam2Source(this).also { cam2 = it }
+        c.extraRotation = getSharedPreferences("lane", MODE_PRIVATE).getInt("camRot", 0)
+        c.start(
+            camChoice,
+            { bmp ->
+                if (!videoRunning) {
+                    show(pipeline.processFrame(bmp, SystemClock.elapsedRealtime(), true))
+                }
+            },
+            { msg -> runOnUiThread { statusView.text = msg } }
+        )
     }
 
     private fun handleCameraFrame(proxy: ImageProxy) {
@@ -663,16 +719,19 @@ class MainActivity : ComponentActivity() {
         // back in the main screen: close the floating window
         stopService(Intent(this, OverlayService::class.java))
         if (speedEnabled && pipeline.opencvReady) startSpeed()
+        if (useCam2) startCamera2()
     }
 
     override fun onPause() {
         gps?.stop()
+        cam2?.stop()
         pipeline.saveLearning()
         super.onPause()
     }
 
     override fun onDestroy() {
         videoRunning = false
+        cam2?.stop()
         pipeline.onAiReady = null
         analysisExecutor.shutdown()
         super.onDestroy()
