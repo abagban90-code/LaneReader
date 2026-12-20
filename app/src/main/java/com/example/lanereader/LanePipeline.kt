@@ -329,8 +329,8 @@ class LanePipeline private constructor(context: Context) {
             emptyList()
         }
 
-        // ۱) فقط ماشین‌های داخل لاین خودمون؛ نزدیک‌ترین‌شون
-        val candidate = vehicleAll
+        // ۱) فقط وقتی خط خوان حداقل یک خط پیدا کرده؛ فقط ماشین‌های داخل لاین خودمون، نزدیک‌ترین‌شون
+        val candidate = if (!lane.hasAny) null else vehicleAll
             .filter { inMyLane(it, lane, bmp.width, bmp.height) }
             .maxByOrNull { it.box.bottom }
 
@@ -415,12 +415,14 @@ class LanePipeline private constructor(context: Context) {
             }
         }
 
-        // ---- ماشین جلو و هشدار برخورد ----
+        // ---- ماشین جلو و هشدار برخورد (فقط وقتی حداقل یک خط پیدا شده) ----
         var distanceText = "Car ahead: —"
         var alertText: String? = null
         var alertColor = 0xEECC0000.toInt()
         if (!vehicleDetector.available) {
             distanceText = "Car detection unavailable (model not loaded)"
+        } else if (!lane.hasAny) {
+            distanceText = "Car ahead: — (waiting for a lane line)"
         } else {
             val d = state.distanceM
             if (d != null) {
