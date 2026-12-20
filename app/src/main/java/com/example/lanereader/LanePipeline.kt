@@ -301,6 +301,18 @@ class LanePipeline private constructor(context: Context) {
         return cx > w * 0.40 && cx < w * 0.60
     }
 
+    /**
+     * کاپوت یا شیشه خود ماشین ما گاهی به‌عنوان «ماشین» تشخیص داده می‌شه.
+     * هر جعبه‌ای که بالاش توی ناحیه کاپوت (زیر خط پایین ROI) باشه، نادیده گرفته می‌شه.
+     */
+    private fun isOwnHood(v: VehicleDetector.Vehicle, h: Int, hoodY: Double): Boolean {
+        val top = v.box.top.toDouble()
+        val bottom = v.box.bottom.toDouble()
+        if (top >= hoodY - h * 0.03) return true
+        if (bottom >= h * 0.98 && top >= hoodY - h * 0.12) return true
+        return false
+    }
+
     fun processFrame(src: Bitmap, timeMs: Long, useGpsSpeed: Boolean): Output {
         val maxW = 640
         val bmp = if (src.width > maxW) {
@@ -329,8 +341,11 @@ class LanePipeline private constructor(context: Context) {
             emptyList()
         }
 
-        // ۱) فقط وقتی خط خوان حداقل یک خط پیدا کرده؛ فقط ماشین‌های داخل لاین خودمون، نزدیک‌ترین‌شون
+        // ۱) فقط وقتی خط خوان حداقل یک خط پیدا کرده؛ کاپوت خودمون حساب نمی‌شه؛
+        //    فقط ماشین‌های داخل لاین خودمون، نزدیک‌ترین‌شون
+        val hoodY = laneDetector.roiBottomRatio * bmp.height
         val candidate = if (!lane.hasAny) null else vehicleAll
+            .filter { !isOwnHood(it, bmp.height, hoodY) }
             .filter { inMyLane(it, lane, bmp.width, bmp.height) }
             .maxByOrNull { it.box.bottom }
 
