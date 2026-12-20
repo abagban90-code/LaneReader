@@ -312,8 +312,6 @@ class RoadView(context: Context) : View(context) {
         val base = h * 0.945f
         p.textSize = numSize
         p.textAlign = Paint.Align.LEFT
-        fill(0x2200E5FF)
-        canvas.drawText("888", left, base, p)
         val txt = String.format(Locale.US, "%3d", shown.roundToInt().coerceIn(0, 999))
         fill(0xFF00E5FF.toInt())
         p.setShadowLayer(numSize * 0.25f, 0f, 0f, 0xFF00E5FF.toInt())
