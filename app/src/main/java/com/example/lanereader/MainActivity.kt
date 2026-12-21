@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var road: RoadView
     private lateinit var aiButton: Button
     private lateinit var camButton: Button
+    private lateinit var volButton: Button
     private lateinit var bar: LinearLayout
     private lateinit var roiPanel: LinearLayout
     private lateinit var roiTopLabel: TextView
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity() {
         pipeline = LanePipeline.get(this)
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
         updateAiButton()
+        updateVolButton()
 
         // restore the saved detection area (ROI) and camera choice
         val lp = getSharedPreferences("lane", MODE_PRIVATE)
@@ -324,6 +326,9 @@ class MainActivity : ComponentActivity() {
         }
         bar.addView(wrongButton)
 
+        volButton = makeButton("Vol") { cycleVolume() }
+        bar.addView(volButton)
+
         bar.addView(makeButton("View") {
             setRoadMode(!roadMode)
         })
@@ -393,6 +398,22 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    // ---------------- beep volume ----------------
+
+    private fun updateVolButton() {
+        val v = pipeline.beepVolume
+        volButton.text = if (v <= 0) "Beep: Off" else "Beep: $v%"
+    }
+
+    /** Tap: 100 -> 75 -> 50 -> 25 -> Off -> 100 ... (plays a test beep) */
+    private fun cycleVolume() {
+        val levels = intArrayOf(100, 75, 50, 25, 0)
+        val cur = pipeline.beepVolume
+        val next = levels.firstOrNull { it < cur } ?: 100
+        pipeline.setBeepVolume(next)
+        updateVolButton()
     }
 
     // ---------------- camera choice ----------------
