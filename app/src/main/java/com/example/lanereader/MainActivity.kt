@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var aiButton: Button
     private lateinit var camButton: Button
     private lateinit var volButton: Button
+    private lateinit var nav: NavBanner
     private lateinit var bar: LinearLayout
     private lateinit var roiPanel: LinearLayout
     private lateinit var roiTopLabel: TextView
@@ -84,6 +85,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // turn-by-turn info from the map app, refreshed every second
+    private val navTick = object : Runnable {
+        override fun run() {
+            nav.refresh()
+            uiHandler.postDelayed(this, 1000)
+        }
+    }
+
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
             if (res[Manifest.permission.CAMERA] == true) {
@@ -109,6 +118,7 @@ class MainActivity : ComponentActivity() {
 
         buildUi()
         showBar()
+        uiHandler.post(navTick)
 
         pipeline = LanePipeline.get(this)
         pipeline.onAiReady = { runOnUiThread { updateAiButton() } }
@@ -208,6 +218,15 @@ class MainActivity : ComponentActivity() {
             addView(alertView)
         }
         root.addView(top, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START))
+
+        // turn-by-turn banner (from the map app notification), top right
+        nav = NavBanner(this)
+        root.addView(
+            nav,
+            FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END).apply {
+                setMargins(0, (8 * density).toInt(), (8 * density).toInt(), 0)
+            }
+        )
 
         speedo = SpeedometerView(this)
         val size = (190 * density).toInt()
@@ -329,6 +348,8 @@ class MainActivity : ComponentActivity() {
         volButton = makeButton("Vol") { cycleVolume() }
         bar.addView(volButton)
 
+        bar.addView(makeButton("Nav") { navSetup() })
+
         bar.addView(makeButton("View") {
             setRoadMode(!roadMode)
         })
@@ -398,6 +419,34 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    // ---------------- navigation info ----------------
+
+    private fun navAccessGranted(): Boolean {
+        val s = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+        return s != null && s.contains(packageName)
+    }
+
+    private fun navSetup() {
+        if (!navAccessGranted()) {
+            Toast.makeText(
+                this,
+                "Allow \"Lane Reader\" in Notification access, then come back",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            } catch (e: Exception) {
+                Toast.makeText(this, "Could not open the settings screen", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "Navigation info is ON. Start a route in your map app; the next turn shows at the top right.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     // ---------------- beep volume ----------------
