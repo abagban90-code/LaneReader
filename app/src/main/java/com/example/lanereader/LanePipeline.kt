@@ -39,16 +39,40 @@ fun ImageProxy.toUprightBitmap(): Bitmap {
     return bmp
 }
 
-/** صدای هشدارها. */
-class Beeper {
-    private val tone: ToneGenerator? = try {
-        ToneGenerator(AudioManager.STREAM_ALARM, 100)
-    } catch (e: Exception) {
-        null
-    }
+/** صدای هشدارها. حجم صدا (۰ تا ۱۰۰) قابل تنظیمه؛ ۰ = بی‌صدا. */
+class Beeper(initialVolume: Int) {
+    @Volatile var volume: Int = initialVolume
+        private set
+    private var tone: ToneGenerator? = make(initialVolume)
     private var lastLane = 0L
     private var lastCollision = 0L
 
+    private fun make(v: Int): ToneGenerator? {
+        if (v <= 0) return null
+        return try {
+            ToneGenerator(AudioManager.STREAM_ALARM, v.coerceIn(1, 100))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun setVolume(v: Int) {
+        volume = v.coerceIn(0, 100)
+        try { tone?.release() } catch (_: Exception) {}
+        tone = make(volume)
+    }
+
+    /** یک بوق کوتاه برای امتحان کردن صدا */
+    @Synchronized
+    fun test() {
+        try {
+            tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 250)
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
     fun lane() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastLane < 1200) return
@@ -59,6 +83,7 @@ class Beeper {
         }
     }
 
+    @Synchronized
     fun collision(danger: Boolean) {
         val now = SystemClock.elapsedRealtime()
         val gap = if (danger) 500L else 1500L
@@ -135,7 +160,19 @@ class LanePipeline private constructor(context: Context) {
     val laneDetector = LaneDetector()
     val vehicleDetector = VehicleDetector(appContext)
     val warner = CollisionWarner()
-    private val beeper = Beeper()
+    private val beeper = Beeper(
+        appContext.getSharedPreferences("lane", Context.MODE_PRIVATE).getInt("beepVol", 100)
+    )
+
+    /** حجم بوق (۰ تا ۱۰۰) */
+    val beepVolume: Int get() = beeper.volume
+
+    fun setBeepVolume(v: Int) {
+        beeper.setVolume(v)
+        appContext.getSharedPreferences("lane", Context.MODE_PRIVATE).edit()
+            .putInt("beepVol", beeper.volume).apply()
+        beeper.test()
+    }
 
     @Volatile var aiModel: AiLaneModel? = null
     @Volatile var useAi = false
@@ -450,12 +487,13 @@ class LanePipeline private constructor(context: Context) {
                     CollisionWarner.Level.DANGER -> {
                         alertText = "⚠ COLLISION RISK! BRAKE"
                         alertColor = 0xEECC0000.toInt()
-                        beeper.collision(true)
+                        // بوق فقط وقتی فاصله داره کم می‌شه (ttc فقط وقتی هست که نزدیک می‌شیم)
+                        if (ttc != null) beeper.collision(true)
                     }
                     CollisionWarner.Level.CAUTION -> {
                         alertText = "⚠ Too close"
                         alertColor = 0xEEE08A00.toInt()
-                        beeper.collision(false)
+                        if (ttc != null) beeper.collision(false)
                     }
                     CollisionWarner.Level.NONE -> {}
                 }
